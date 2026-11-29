@@ -53,3 +53,20 @@ def test_file_dates(tmp_path):
     git("commit", "-qam", "two", date="2025-06-07T00:00:00Z")
     assert file_dates(tmp_path / "mibs") == {"A-MIB": "2024-01-02", "acme/B-MIB": "2025-06-07"}
     assert file_dates(tmp_path / "nowhere") == {}
+
+
+def test_site_size_report(fixtures_dir, tmp_path, monkeypatch, capsys):
+    from mibsite.build import report_size, site_size
+    monkeypatch.setattr("mibsite.build.load_enterprises", lambda cache: {})
+    lib = _fake_librenms(fixtures_dir, tmp_path)
+    out = tmp_path / "site"
+    stats = build(lib, out, "https://mibs.example.org", jobs=2, only=None, extra=None, cache=tmp_path / "cache")
+    total, sections = site_size(out)
+    assert stats["bytes"] == total > 0
+    names = [n for n, _, _ in sections]
+    assert "mib" in names and "(root)" in names  # top-level files are their own line
+    assert sum(b for _, b, _ in sections) == total
+    capsys.readouterr()
+    report_size(out)
+    printed = capsys.readouterr().out
+    assert "Site size:" in printed and "of the 950 MB budget" in printed

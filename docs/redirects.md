@@ -36,7 +36,8 @@ Two kinds of entry appear in it.
   changes whenever an alias is added or IANA renames an entry. It is finite and short, a few dozen entries.
 
 `/oid/<OID>/` pages are *not* in the list. They are aliases that exist on purpose, pointing at the page of
-the object with that OID, and there are tens of thousands of them. Leave those as the generated stubs.
+the object with that OID, and there are over twenty thousand of them. Leave those as the generated stubs,
+which are leaner than the ones above: an OID URL carries no `#anchor`, so they need no script.
 
 ## Rule 1: the `_root` MIB pages (one wildcard rule)
 

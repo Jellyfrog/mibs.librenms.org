@@ -46,3 +46,17 @@ def test_select_keeps_the_top_of_the_tree_when_it_runs_out():
 def test_object_url_follows_the_mib_label():
     assert object_url(_mib("IF-MIB"), "ifInOctets") == "/object/IF-MIB/ifInOctets/"
     assert object_url(_mib("C-MIB", "cisco"), "cName") == "/object/cisco/C-MIB/cName/"
+
+
+def test_select_reaches_the_mibs_that_matter_before_the_cap():
+    """The cap cuts the last tier off mid-list, so the order MIBs are reached in decides what is covered."""
+    big = Module("APPLETALK-MIB", "_root", "_root/APPLETALK-MIB", "pysmi",
+                 objects=[Obj(f"at{i}", f"1.3.6.1.2.1.13.{i}", "scalar") for i in range(10)])
+    hub = Module("IF-MIB", "_root", "_root/IF-MIB", "pysmi",
+                 objects=[Obj(f"if{i}", f"1.3.6.1.2.1.2.{i}", "scalar") for i in range(10)])
+    mods = [big, hub]  # APPLETALK-MIB sorts first alphabetically
+    vendors = {m.id: "Standards (IETF)" for m in mods}
+    assert select(mods, vendors, Usage(), {}, cap=10) == {big.id: {f"at{i}" for i in range(10)}}
+    # 1,400 MIBs import IF-MIB and none imports APPLETALK-MIB, so IF-MIB is covered first
+    picked = select(mods, vendors, Usage(), {}, cap=10, imported_by={hub.id: 1400})
+    assert picked == {hub.id: {f"if{i}" for i in range(10)}}

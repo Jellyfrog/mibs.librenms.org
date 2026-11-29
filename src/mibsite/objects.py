@@ -15,9 +15,11 @@ from .model import Module
 from .symbols import oid_key
 from .usage import Usage
 
-# How many objects get a page. The budget is GitHub Pages' 1 GB: a MIB page averages ~85 KB and an object
-# page ~5 KB, so 40,000 of them is about a fifth of the site. `mibsite build --object-pages N` overrides it.
-MAX_PAGES = 40_000
+# How many objects get a page. The budget is GitHub Pages' 1 GB, and the MIB pages and the search index
+# already use about 700 MB of it, so this is what is left rather than what would be nice: an object page and
+# its OID alias cost ~7.5 KB together, which puts 22,000 of them at ~165 MB. The build prints the total
+# against the budget; `mibsite build --object-pages N` overrides this.
+MAX_PAGES = 22_000
 # kinds that hold or describe data; a plain node or an identity is a branch of the tree, not something to look up
 PAGE_KINDS = ("scalar", "column", "table", "row", "notification")
 
@@ -27,7 +29,7 @@ def _standard(vendor: str) -> bool:
 
 
 def select(mods: list[Module], vendors: dict[str, str], usage: Usage, examples: dict,
-           cap: int = MAX_PAGES) -> dict[str, set[str]]:
+           cap: int = MAX_PAGES, imported_by: dict[str, int] | None = None) -> dict[str, set[str]]:
     """Module id -> names of its objects that get a page, in priority order until `cap` is reached:
 
     1. objects LibreNMS polls (the ones its users see in graphs, and look up by name),
@@ -36,7 +38,18 @@ def select(mods: list[Module], vendors: dict[str, str], usage: Usage, examples: 
     4. tables, rows and notifications of the MIBs LibreNMS uses, then of every MIB (the entry points people
        walk a subtree from),
     5. whatever is left, MIB by MIB.
+
+    Which MIBs a tier reaches before the cap matters more than the tiers themselves, because the cap cuts
+    the last one off in the middle. `_importance` decides that order; passing `imported_by` (module id ->
+    how many MIBs import it) is what makes it meaningful, so render_site hands over the symbol table's count.
     """
+    weight = imported_by or {}
+
+    def _importance(m: Module) -> tuple:
+        """Most imported first, then the MIBs LibreNMS polls most, then the smallest: a MIB that half the
+        tree imports is one people look up, and a small MIB is covered completely for the same budget that
+        a 500-object MIB would spend on one subtree."""
+        return (-weight.get(m.id, 0), -len(usage.objects.get(m.id, ())), len(m.objects), m.name.lower(), m.id)
     by_id = {m.id: m for m in mods}
     kinds = {m.id: {o.name: o.kind for o in m.objects if o.oid and o.kind in PAGE_KINDS}
              for m in mods if m.shows_objects}
@@ -61,18 +74,16 @@ def select(mods: list[Module], vendors: dict[str, str], usage: Usage, examples: 
     for mid in sorted(usage.objects, key=lambda i: (-len(usage.objects[i]), i)):
         if mid in by_id:
             take(mid, by_oid(mid, usage.objects[mid]))
-    for m in mods:
-        if _standard(vendors.get(m.id, "")):
-            take(m.id, by_oid(m.id, kinds.get(m.id, {})))
+    for m in sorted((m for m in mods if _standard(vendors.get(m.id, ""))), key=_importance):
+        take(m.id, by_oid(m.id, kinds.get(m.id, {})))
     for mid, values in sorted(examples.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         if mid in by_id:
             take(mid, by_oid(mid, values))
     for group in (usage.modules, {m.id for m in mods}):
-        for mid in sorted(group):
-            if mid in by_id:
-                take(mid, by_oid(mid, [n for n, k in (kinds.get(mid) or {}).items()
-                                       if k in ("table", "row", "notification")]))
-    for m in mods:
+        for m in sorted((by_id[i] for i in group if i in by_id), key=_importance):
+            take(m.id, by_oid(m.id, [n for n, k in (kinds.get(m.id) or {}).items()
+                                     if k in ("table", "row", "notification")]))
+    for m in sorted(mods, key=_importance):
         take(m.id, by_oid(m.id, kinds.get(m.id, {})))
     return {mid: names for mid, names in picked.items() if names}
 

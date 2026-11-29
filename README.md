@@ -16,7 +16,7 @@ uv run pytest                         # tests
 
 ## What the site holds
 
-A page per MIB (the OID tree, types, descriptions, imports, traps, example values), a page per vendor, and a page for each of the most looked-up objects: the ones LibreNMS polls, every object of a standard MIB, then the rest in priority order up to `objects.MAX_PAGES`. Each object page also answers at `/oid/<its OID>/`. Around those: `/mibs/` and `/vendors/` indexes, `/oid/` for the OID tree's branches, `/snmp/` for four explanatory guides, `/about/`, `/stats/`, `/changes/` with an Atom feed at `/feed.xml`, and a sitemap index at `/sitemap.xml` over one sitemap per section.
+A page per MIB (the OID tree, types, descriptions, imports, traps, example values), a page per vendor, and a page for each of the most looked-up objects: the ones LibreNMS polls, every object of a standard MIB, then the rest in priority order up to `objects.MAX_PAGES`. The cap exists because the MIB pages and the search index already use about 700 MB of the 1 GB that GitHub Pages publishes; every build prints the total against that budget and where it goes. Each object page also answers at `/oid/<its OID>/`. Around those: `/mibs/` and `/vendors/` indexes, `/oid/` for the OID tree's branches, `/snmp/` for four explanatory guides, `/about/`, `/stats/`, `/changes/` with an Atom feed at `/feed.xml`, and a sitemap index at `/sitemap.xml` over one sitemap per section.
 
 ## How it works
 

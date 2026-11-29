@@ -344,7 +344,7 @@ def object_description(o: Obj, m: Module, intro: str) -> str:
 
 
 MAX_CHILDREN = 24  # listed on an object page; the MIB's OID tree has them all
-MAX_SIBLINGS = 8   # kept small on purpose: a few neighbours link the pages together, and 40,000 pages
+MAX_SIBLINGS = 6   # kept small on purpose: a few neighbours link the pages together, and 40,000 pages
                    # each carrying a full sibling list would cost more disk than the OID trees do
 
 
@@ -463,20 +463,25 @@ def related_mibs(m: Module, vendor: str, vendor_mods: list[Module]) -> dict | No
     return {"mods": [{"name": x.name, "url": x.url} for x in picked], "count": len(vendor_mods)}
 
 
-def write_redirect(out: Path, cfg: SiteConfig, path: str, target: str, label: str) -> tuple[str, str]:
-    """A page at URL path `path` that sends visitors and search engines on to `target` (also a URL path),
-    keeping any #anchor. No noindex: with the canonical link and the instant refresh, search engines move the
-    old URL's standing to the new one. GitHub Pages cannot serve a 301, so the redirect is in the page; see
-    docs/redirects.md for the Cloudflare rules that make them real 301s. Returns the pair for redirects.json."""
+def write_redirect(out: Path, cfg: SiteConfig, path: str, target: str, label: str,
+                   keep_hash: bool = True) -> tuple[str, str]:
+    """A page at URL path `path` that sends visitors and search engines on to `target` (also a URL path).
+    No noindex: with the canonical link and the instant refresh, search engines move the old URL's standing
+    to the new one. GitHub Pages cannot serve a 301, so the redirect is in the page; see docs/redirects.md
+    for the Cloudflare rules that make them real 301s. Returns the pair for redirects.json.
+
+    keep_hash adds the script that carries an #anchor across, and a line to read if neither the refresh nor
+    the script runs. The OID aliases pass False: there are tens of thousands of them, an OID URL has no
+    anchor to keep, and 200 bytes each is 8 MB of the site."""
     to = escape(site_root(cfg) + target)
     dest = out / path.strip("/") / "index.html"
     dest.parent.mkdir(parents=True, exist_ok=True)
+    tail = (f'<script>location.replace("{to}" + location.hash)</script>'
+            f'<p>Moved to <a href="{to}">{to}</a>.</p>' if keep_hash else f'<a href="{to}">{to}</a>')
     dest.write_text(
         f'<!doctype html><meta charset="utf-8"><title>{escape(label)} has moved</title>'
         f'<link rel="canonical" href="{escape(cfg.base_url + target)}">'
-        f'<meta http-equiv="refresh" content="0; url={to}">'
-        f'<script>location.replace("{to}" + location.hash)</script>'
-        f'<p>Moved to <a href="{to}">{to}</a>.</p>\n')
+        f'<meta http-equiv="refresh" content="0; url={to}">' + tail + "\n")
     return path, target
 
 
@@ -654,7 +659,7 @@ def write_oid_aliases(out: Path, cfg: SiteConfig, oids: list[tuple[str, str, boo
         if _NUMERIC_OID.fullmatch(oid):  # a lenient parse can leave something that is no OID; not a URL
             best.setdefault(oid, path)
     for oid, path in best.items():
-        write_redirect(out, cfg, oid_url(oid), path, oid)
+        write_redirect(out, cfg, oid_url(oid), path, oid, keep_hash=False)
     return len(best)
 
 def render_site(out: Path, modules: list[Module], table: SymbolTable, vendors: dict[str, str], examples: dict,
@@ -689,7 +694,8 @@ def render_site(out: Path, modules: list[Module], table: SymbolTable, vendors: d
     def used_objects(m: Module) -> int | None:
         return len(usage.objects[m.id]) if m.id in usage.objects else 0 if m.id in usage.modules else None
 
-    selected = select(mods, vendors, usage, examples, object_cap)
+    selected = select(mods, vendors, usage, examples, object_cap,
+                      {mid: len(src) for mid, src in table.imported_by.items()})
     contexts = [mib_context(m, table, vendors.get(m.id, "Other"), examples.get(m.id, {}), cfg, all_tcs,
                             modified.get(m.id), used_objects(m), related_mibs(m, vendors.get(m.id, "Other"),
                                          by_vendor[slugify(vendors.get(m.id, "Other"))]),

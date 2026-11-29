@@ -47,6 +47,7 @@ class Usage:
     by_name: set[str] = field(default_factory=set)   # module ids seen by name alone
     by_oid: set[str] = field(default_factory=set)    # module ids seen through a numeric OID
     by_object: set[str] = field(default_factory=set)  # module ids seen through a bare object name
+    os_dirs: dict[str, set[str]] = field(default_factory=dict)  # LibreNMS OS name -> the mibs/ folders it names
 
     @property
     def modules(self) -> set[str]:
@@ -61,7 +62,8 @@ def _pick(mods, dirs: set[str]):
 
 
 def _os_mib_dirs(librenms: Path) -> dict[str, set[str]]:
-    """OS name -> its mib_dir, from resources/definitions/os_detection/<os>.yaml"""
+    """OS name -> its mib_dir, from resources/definitions/os_detection/<os>.yaml. Kept on the Usage object:
+    the vendor pages list the LibreNMS OSes that read a vendor's MIBs."""
     out = {}
     for p in (librenms / "resources/definitions/os_detection").glob("*.yaml"):
         out[p.stem] = set(_MIB_DIR_RE.findall(p.read_text(errors="replace")))
@@ -84,7 +86,7 @@ def collect_usage(librenms: Path, modules: list[Module]) -> Usage:
             if o.kind in _DATA_KINDS:
                 owners_of[o.name].append(m)
     os_dirs = _os_mib_dirs(librenms)
-    usage = Usage()
+    usage = Usage(os_dirs=os_dirs)
 
     def credit(mid: str, obj: str | None, kind: set[str]) -> None:
         kind.add(mid)

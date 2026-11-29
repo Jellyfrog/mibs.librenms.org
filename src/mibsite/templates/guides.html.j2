@@ -1,0 +1,17 @@
+{% extends "base.html.j2" %}
+{% from "_guides.html.j2" import guide_links %}
+{% block title %}SNMP, MIBs and OIDs explained | LibreNMS{% endblock %}
+{% block description %}Short guides to SNMP MIBs: how to read an OID, what the objects in a MIB are, how to query a MIB with net-snmp, and how LibreNMS uses the MIB files on this site.{% endblock %}
+{% block head %}
+{{ jsonld.collection(cfg, "SNMP, MIBs and OIDs explained", self.description(), path) }}
+{{ jsonld.breadcrumbs(cfg, [("Guides", path)]) }}
+{% endblock %}
+{% block main %}
+<h1>SNMP, MIBs and OIDs</h1>
+<p class="muted">Four short pages on what the MIBs on this site contain and how to use them.</p>
+<section class="card">{{ guide_links(guides) }}</section>
+<section class="card">
+  <h2>In one paragraph</h2>
+  <p>SNMP, the Simple Network Management Protocol, lets a monitoring system read values from a device. Every value has a numeric address, its object identifier or OID, such as <code>1.3.6.1.2.1.2.2.1.10</code>. A MIB, or Management Information Base, is a text file that gives those numbers names, types and descriptions: it is the dictionary, not the data. <a href="{{ root }}/">This site</a> publishes every MIB that <a href="https://www.librenms.org/">LibreNMS</a> ships, so you can look up what a device is telling you.</p>
+</section>
+{% endblock %}

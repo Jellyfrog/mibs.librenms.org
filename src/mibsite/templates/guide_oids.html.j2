@@ -1,0 +1,50 @@
+{% extends "base.html.j2" %}
+{% from "_guides.html.j2" import guide_links %}
+{% block title %}How to read an SNMP OID | LibreNMS{% endblock %}
+{% block description %}{{ summary_text }}{% endblock %}
+{% block head %}
+{{ jsonld.breadcrumbs(cfg, [("Guides", "/snmp/"), (heading, path)]) }}
+{{ jsonld.article(cfg, heading, self.description(), path, "SNMP object identifiers", none) }}
+{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ root }}/snmp/">Guides</a> › {{ heading }}</nav>
+<h1>{{ heading }}</h1>
+<p class="muted">{{ summary_text }}</p>
+<article class="prose">
+<section class="card">
+  <h2>An OID is a path, read left to right</h2>
+  <p>An object identifier is a sequence of numbers separated by dots. Each number is an arc, and each arc is a step down a single global tree. The arcs near the start are shared by almost everything you will meet, and they are what the long prefix <code>1.3.6.1</code> stands for.</p>
+  <table class="stats"><thead><tr><th>OID</th><th>Name</th><th>What it holds</th></tr></thead><tbody>
+    <tr><td><code>1</code></td><td>iso</td><td>The tree the ISO administers. Nearly every SNMP OID starts here.</td></tr>
+    <tr><td><code>1.3</code></td><td>identified-organization</td><td>Organizations registered under ISO.</td></tr>
+    <tr><td><code>1.3.6</code></td><td>dod</td><td>The US Department of Defense, which the internet grew out of.</td></tr>
+    <tr><td><code>1.3.6.1</code></td><td>internet</td><td>Everything the IETF manages for the internet.</td></tr>
+    <tr><td><code>1.3.6.1.2.1</code></td><td>mib-2</td><td>The standard MIBs: interfaces, IP, TCP, hardware inventory.</td></tr>
+    <tr><td><code>1.3.6.1.4.1</code></td><td>enterprises</td><td>One subtree per vendor, numbered by IANA.</td></tr>
+    <tr><td><code>1.3.6.1.6</code></td><td>snmpV2</td><td>SNMP's own management objects.</td></tr>
+  </tbody></table>
+  <p>So <code>1.3.6.1.2.1.2.2.1.10</code> is a standard object, and <code>1.3.6.1.4.1.9.9.109.1.1.1.1.8</code> belongs to the vendor holding enterprise number 9. <a href="{{ root }}/oid/">Browse the branches</a> to see which MIBs live where.</p>
+</section>
+<section class="card">
+  <h2>Vendor numbers come from IANA</h2>
+  <p>The arc after <code>1.3.6.1.4.1</code> identifies the vendor. IANA hands those numbers out, one per organization, and they never change hands in practice: 9 is Cisco, 2636 is Juniper, 2011 is Huawei, 318 is APC. The vendor is then free to lay out everything below its own number however it likes, which is why vendor OIDs get long.</p>
+  <p>This site reads that number out of each MIB's root OID to decide which <a href="{{ root }}/vendors/">vendor</a> the MIB belongs to.</p>
+</section>
+<section class="card">
+  <h2>An object's OID and an instance's OID</h2>
+  <p>A MIB names an object; a device answers for an instance of it. The instance OID is the object's OID with more arcs added, and those extra arcs are what tells you which interface, sensor or process you are looking at.</p>
+  <ul>
+    <li>A single value, called a scalar, takes <code>.0</code>: <code>sysUpTime</code> is <code>1.3.6.1.2.1.1.3</code>, and you read <code>1.3.6.1.2.1.1.3.0</code>.</li>
+    <li>A value in a table takes the row's index: <code>ifInOctets</code> is <code>1.3.6.1.2.1.2.2.1.10</code>, and interface 5 is <code>1.3.6.1.2.1.2.2.1.10.5</code>.</li>
+    <li>An index can be several arcs long, or be a string encoded as its length followed by its bytes, so a trailing <code>.4.101.116.104.48</code> is the four characters <code>eth0</code>.</li>
+  </ul>
+  <p>Paste either form into <a href="{{ root }}/search/">the search box</a>. An instance OID that no MIB defines still resolves: the longest object OID above it is the object you are looking for, and the rest is the instance.</p>
+</section>
+<section class="card">
+  <h2>Names, and why they need a MIB</h2>
+  <p>The same object has a numeric form and a name, and the name only means something to a program that has read the MIB. The usual written form is <code>MIB-NAME::objectName</code>, as in <code>IF-MIB::ifInOctets.5</code>. Without the MIB file, tools print the numbers; with it, they print the name, the type and the units. That translation is the whole job of the files on this site, and <a href="{{ root }}/snmp/net-snmp/">net-snmp</a> does it on the command line.</p>
+  <p>Two cautions. A name is only unique inside its MIB, so two vendors may both define <code>cpuLoad</code> with different OIDs. And an OID is the stable identity: a MIB revision can rename an object, but the number it answers on cannot change without breaking every monitoring system in the field.</p>
+</section>
+<section class="card"><h2>Keep reading</h2>{{ guide_links(guides, path) }}</section>
+</article>
+{% endblock %}

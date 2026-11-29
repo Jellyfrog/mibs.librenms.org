@@ -1,7 +1,7 @@
 {% extends "base.html.j2" %}
 {% from "_letters.html.j2" import letter_groups %}
-{% block title %}{{ vendor }} SNMP MIBs | LibreNMS MIB Browser{% endblock %}
-{% block description %}{{ mods|length }} SNMP MIBs from {{ vendor }}: OID trees, object types and descriptions.{% endblock %}
+{% block title %}{{ vendor }} SNMP MIBs and OIDs | LibreNMS{% endblock %}
+{% block description %}{{ mods|length }} SNMP MIBs from {{ vendor }}{% if oid %} under {{ oid }}{% endif %}: OID trees, object types, descriptions and the objects LibreNMS polls.{% endblock %}
 {% block head %}
 {{ jsonld.collection(cfg, vendor ~ " SNMP MIBs", self.description(), path, mods) }}
 {{ jsonld.breadcrumbs(cfg, [("Vendors", "/vendors/"), (vendor, path)]) }}
@@ -9,7 +9,25 @@
 {% block main %}
 <nav class="crumbs" aria-label="Breadcrumb"><a href="{{ root }}/vendors/">Vendors</a> › {{ vendor }}</nav>
 <h1>{{ vendor }}</h1>
-<p class="muted">{{ mods|length }} MIB{{ "s" if mods|length != 1 }}.</p>
+<section class="card summary">
+  <p class="intro">{{ intro }}</p>
+  <dl class="meta">
+    <dt>MIBs</dt><dd>{{ "{:,}".format(mods|length) }}</dd>
+    {% if oid %}<dt>Enterprise OID</dt><dd><code class="oid">{{ oid }}</code> <small>(<a href="{{ root }}/oid/1.3.6.1.4.1/">all enterprises</a>)</small></dd>{% endif %}
+    {% if oses %}<dt>LibreNMS device OSes</dt><dd>{% for os in oses %}<code>{{ os }}</code>{% if not loop.last %} {% endif %}{% endfor %}</dd>{% endif %}
+  </dl>
+  {% if oses %}<p class="muted small">An OS is how LibreNMS names a device type. These read MIBs from this vendor's folder; see <a href="{{ root }}/snmp/librenms/">how LibreNMS uses MIBs</a>.</p>{% endif %}
+</section>
+{% if top_used %}
+<section class="card">
+  <h2>Most used by LibreNMS</h2>
+  <p class="muted">The MIBs of {{ vendor }} that LibreNMS polls the most objects from.</p>
+  <table class="stats"><thead><tr><th>MIB</th><th>Objects polled</th></tr></thead><tbody>
+  {% for m, n in top_used %}<tr><td><a href="{{ root }}{{ m.url }}">{{ m.name }}</a></td><td>{{ n }}</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+{% endif %}
+<h2>All {{ vendor }} MIBs</h2>
 {% macro mib_item(m) %}<li><a href="{{ root }}{{ m.url }}">{{ m.name }}</a></li>{% endmacro %}
 {% if mods|length > 40 %}{{ letter_groups(groups, mib_item) }}{% else %}<section class="card group"><ul class="cols">{% for m in mods %}{{ mib_item(m) }}{% endfor %}</ul></section>{% endif %}
 {% endblock %}

@@ -53,7 +53,8 @@ def test_render_site(tmp_path):
     assert 'id="letter-E"' in vendors_page and 'id="letter-S"' in vendors_page
     assert vendors_page.index('id="letter-A"') < vendors_page.index('id="letter-E"')
     assert (tmp_path / "vendors/example/index.html").exists()
-    assert "https://mibs.example.org/mib/GOOD-MIB/" in (tmp_path / "sitemap.xml").read_text()
+    assert "https://mibs.example.org/sitemap-mibs.xml" in (tmp_path / "sitemap.xml").read_text()
+    assert "https://mibs.example.org/mib/GOOD-MIB/" in (tmp_path / "sitemap-mibs.xml").read_text()
     assert "Sitemap: https://mibs.example.org/sitemap.xml" in (tmp_path / "robots.txt").read_text()
     assert (tmp_path / "CNAME").read_text().strip() == "mibs.example.org"
     assert (tmp_path / "assets/style.css").exists() and (tmp_path / "404.html").exists()
@@ -157,16 +158,16 @@ def test_seo_titles_descriptions_and_lastmod(tmp_path):
     pages = render_site(tmp_path, mods, SymbolTable(mods), {good.id: "Example"}, {},
                         SiteConfig("https://x.test", "abc", "d"), jobs=1, modified={good.id: "2025-03-04"})
     page = canon((tmp_path / "mib/GOOD-MIB/index.html").read_text())
-    assert "<title>GOOD-MIB (1.3.6.1.4.1.99999) – Example SNMP MIB | LibreNMS MIB Browser</title>" in page
+    assert "<title>GOOD-MIB – SNMP MIB (1.3.6.1.4.1.99999) | LibreNMS</title>" in page
     desc = re.search(r'<meta content="([^"]*)" name="description"', page).group(1)
     assert desc.startswith("GOOD-MIB: The MIB module for managing widgets.") and desc.endswith("…") and len(desc) <= 160
     article = [json.loads(j) for j in re.findall(r'<script type="application/ld\+json">(.*?)</script>', page)][1]
     assert article["dateModified"] == "2025-03-04" and article["publisher"] == {"@id": "https://www.librenms.org/#org"}
     bare_page = canon((tmp_path / "mib/acme/BARE-MIB/index.html").read_text())
-    assert "<title>BARE-MIB (1.3.6.1.4.1.5) – SNMP MIB |" in bare_page  # vendor "Other" is left out
+    assert "<title>BARE-MIB – SNMP MIB (1.3.6.1.4.1.5) | LibreNMS</title>" in bare_page
     assert 'content="BARE-MIB is an SNMP MIB under OID 1.3.6.1.4.1.5. It defines 1 object." name="description"' in bare_page
     assert "dateModified" not in bare_page
-    sitemap = (tmp_path / "sitemap.xml").read_text()
+    sitemap = (tmp_path / "sitemap-mibs.xml").read_text()
     assert "<loc>https://x.test/mib/GOOD-MIB/</loc><lastmod>2025-03-04</lastmod></url>" in sitemap
     assert "<loc>https://x.test/mib/acme/BARE-MIB/</loc></url>" in sitemap
     descriptions = set()
@@ -196,7 +197,9 @@ def test_home_page_has_popular_mibs_and_about_text(tmp_path):
     home = canon((tmp_path / "index.html").read_text())
     assert "Popular MIBs" in home and '<a href="/mib/GOOD-MIB/">GOOD-MIB</a>' in home
     assert "Widgets on a device." in home and "Copyright" not in home
-    assert "About the LibreNMS MIB Browser" in home
+    assert "What a MIB is" in home and 'href="/about/"' in home
+    about = canon((tmp_path / "about/index.html").read_text())
+    assert "About the LibreNMS MIB Browser" in about and "Where the content comes from" in about
     text = re.sub(r"<[^>]+>", " ", home.split("<main>")[1].split("</main>")[0])
     assert len(text.split()) >= 250
 
@@ -253,7 +256,8 @@ def test_rows_leave_out_only_trailing_empty_cells(tmp_path):
         Obj("rRoot", "1.3.6.1.4.1.7", "node"),
         Obj("rAcc", "1.3.6.1.4.1.7.1", "scalar", "Integer32", "read-only", "current"),
         Obj("rOld", "1.3.6.1.4.1.7.2", "scalar", "Integer32", None, "deprecated")])
-    render_site(tmp_path, [m], SymbolTable([m]), {}, {}, SiteConfig("https://x.test", "abc", "d"), jobs=1)
+    render_site(tmp_path, [m], SymbolTable([m]), {}, {}, SiteConfig("https://x.test", "abc", "d"), jobs=1,
+                object_cap=0)  # no object pages, so no detail row follows a row
     page = canon((tmp_path / "mib/R-MIB/index.html").read_text())
     assert '<td class="o">1.3.6.1.4.1.7.1<td class="syn">Integer32<td><span class="acc">RO</span><tr' in page
     assert '<td class="o">1.3.6.1.4.1.7.2<td class="syn">Integer32<td><td><span class="st">deprecated</span></table>' in page
@@ -288,10 +292,10 @@ def test_intro_related_and_list_lastmod(tmp_path):
     assert "More MIBs from" not in canon((tmp_path / "mib/LONE-MIB/index.html").read_text())  # vendor "Other"
     small = canon((tmp_path / "mib/apc/APC05-MIB/index.html").read_text())
     assert "1 other MIB imports" not in small and "LibreNMS uses" not in small
-    sitemap = (tmp_path / "sitemap.xml").read_text()
+    sitemap = (tmp_path / "sitemap-vendors.xml").read_text()
     assert "<loc>https://x.test/vendors/apc/</loc><lastmod>2025-06-01</lastmod>" in sitemap
-    assert "<loc>https://x.test/</loc><lastmod>2025-06-01</lastmod>" in sitemap
-    assert "<loc>https://x.test/stats/</loc></url>" in sitemap
+    assert "<loc>https://x.test/</loc><lastmod>2025-06-01</lastmod>" in (tmp_path / "sitemap-core.xml").read_text()
+    assert "<loc>https://x.test/stats/</loc></url>" in (tmp_path / "sitemap-core.xml").read_text()
     old = (tmp_path / "mib/_root/LONE-MIB/index.html").read_text()
     assert "noindex" not in old and 'rel="canonical"' in old
     assert "<h1>Find SNMP MIBs, objects and OIDs</h1>" in canon((tmp_path / "search/index.html").read_text())
@@ -306,3 +310,185 @@ def test_intro_textual_conventions():
     both = Module("B-MIB", "_root", "B-MIB", "pysmi", objects=[Obj("b", "1.3.6.1.4.1.9.1", "scalar")], tcs=tcs)
     assert "It defines 1 object, including 1 scalar. It also defines 2 textual conventions." in intro_text(
         intro(both, "Standards (IETF)", "1.3.6.1.4.1.9", 1, None, 0))
+
+
+def _if_mib():
+    return Module("IF-MIB", "_root", "IF-MIB", "pysmi", objects=[
+        Obj("ifTable", "1.3.6.1.2.1.2.2", "table"),
+        Obj("ifEntry", "1.3.6.1.2.1.2.2.1", "row", indexes=["ifIndex"]),
+        Obj("ifIndex", "1.3.6.1.2.1.2.2.1.1", "column", "InterfaceIndex", "read-only", "current"),
+        Obj("ifOperStatus", "1.3.6.1.2.1.2.2.1.8", "column", "INTEGER", "read-only", "current",
+            enums={"up": 1, "down": 2}),
+        Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column", "Counter32", "read-only", "current",
+            units="octets", description="The total number of octets received on the interface."),
+    ])
+
+
+def test_object_page(tmp_path):
+    import json
+    import re
+    m = _if_mib()
+    examples = {m.id: {"ifInOctets": [{"v": "4210", "t": "Counter32", "i": "5", "f": "cisco-asr"}]}}
+    pages = render_site(tmp_path, [m], SymbolTable([m]), {m.id: "Standards (IETF)"}, examples,
+                        SiteConfig("https://x.test", "sha123", "d"), jobs=1, modified={m.id: "2025-07-08"},
+                        usage=Usage(objects={m.id: {"ifInOctets"}}, by_ref={m.id}))
+    page = canon((tmp_path / "object/IF-MIB/ifInOctets/index.html").read_text())
+    assert "<title>ifInOctets – 1.3.6.1.2.1.2.2.1.10 – IF-MIB | LibreNMS</title>" in page
+    assert 'href="https://x.test/object/IF-MIB/ifInOctets/" rel="canonical"' in page
+    assert ("ifInOctets is a read-only Counter32 table column of ifEntry in the IF-MIB SNMP MIB "
+            "(IETF standard). Its OID is 1.3.6.1.2.1.2.2.1.10. Its values are in octets. "
+            "LibreNMS polls this object.") in page
+    assert "The total number of octets received on the interface." in page
+    desc = re.search(r'<meta content="([^"]*)" name="description"', page).group(1)
+    assert desc == ("ifInOctets (1.3.6.1.2.1.2.2.1.10) in IF-MIB: The total number of octets received on "
+                    "the interface.")
+    assert "snmpwalk -v2c -c &lt;community> &lt;host> IF-MIB::ifInOctets" in page  # minified entities
+    assert "snmptranslate -Td IF-MIB::ifInOctets" in page
+    assert '<a href="/object/IF-MIB/ifEntry/">ifEntry</a>' in page  # parent
+    assert '<a href="/object/IF-MIB/ifIndex/">ifIndex</a>' in page  # sibling
+    assert '<a href="/mib/IF-MIB/#ifInOctets">in the OID tree</a>' in page
+    assert "<code>4210</code>" in page and "sha123/tests/snmpsim/cisco-asr.snmprec\" rel=\"nofollow\">cisco-asr" in page
+    assert '<time datetime="2025-07-08">' in page
+    ld = [json.loads(j) for j in re.findall(r'<script type="application/ld\+json">(.*?)</script>', page)]
+    assert [b["@type"] for b in ld] == ["BreadcrumbList", "DefinedTerm"]
+    assert ld[1]["inDefinedTermSet"] == {"@type": "DefinedTermSet", "name": "IF-MIB",
+                                         "url": "https://x.test/mib/IF-MIB/"}
+    assert [c["name"] for c in ld[0]["itemListElement"]] == ["MIBs", "Standards (IETF)", "IF-MIB", "ifInOctets"]
+    # a table row lists its columns; an enumeration lists its values
+    row = canon((tmp_path / "object/IF-MIB/ifEntry/index.html").read_text())
+    assert "<h2>Columns</h2>" in row and '<a href="/object/IF-MIB/ifInOctets/">ifInOctets</a>' in row
+    assert "ifEntry is a table row of ifTable in the IF-MIB SNMP MIB" in row
+    status = canon((tmp_path / "object/IF-MIB/ifOperStatus/index.html").read_text())
+    assert "<h2>Values</h2>" in status and "<code>1</code> up" in status
+    # the OID tree links to the page, and the OID alias redirects to it
+    mib_page = canon((tmp_path / "mib/IF-MIB/index.html").read_text())
+    assert '<a href="/object/IF-MIB/ifInOctets/">ifInOctets page</a>' in mib_page
+    alias = (tmp_path / "oid/1.3.6.1.2.1.2.2.1.10/index.html").read_text()
+    assert "url=/object/IF-MIB/ifInOctets/" in alias and 'rel="canonical"' in alias
+    assert "/object/IF-MIB/ifInOctets/" in pages
+    assert "<loc>https://x.test/object/IF-MIB/ifInOctets/</loc><lastmod>2025-07-08</lastmod>" in \
+        (tmp_path / "sitemap-objects.xml").read_text()
+    assert "/oid/1.3.6.1.2.1.2.2.1.10/" not in pages  # an alias, not a page of its own
+
+
+def test_object_pages_can_be_turned_off(tmp_path):
+    m = _if_mib()
+    pages = render_site(tmp_path, [m], SymbolTable([m]), {}, {}, SiteConfig("https://x.test", "a", "d"),
+                        jobs=1, object_cap=0)
+    assert not (tmp_path / "object").exists() and not (tmp_path / "oid/1.3.6.1.2.1.2.2.1.10").exists()
+    assert not any(p.startswith("/object/") for p in pages)
+    assert "ifInOctets page" not in canon((tmp_path / "mib/IF-MIB/index.html").read_text())
+
+
+def test_oid_alias_prefers_the_standard_mib(tmp_path):
+    std = Module("IF-MIB", "_root", "IF-MIB", "pysmi",
+                 objects=[Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column", "Counter32")])
+    copy = Module("VENDOR-MIB", "acme", "acme/VENDOR-MIB", "pysmi",
+                  objects=[Obj("vIfInOctets", "1.3.6.1.2.1.2.2.1.10", "column", "Counter32")])
+    mods = [copy, std]  # the vendor MIB sorts first by name, so only the standards rule can decide this
+    render_site(tmp_path, mods, SymbolTable(mods), {std.id: "Standards (IETF)", copy.id: "Acme"}, {},
+                SiteConfig("https://x.test", "a", "d"), jobs=1)
+    assert "url=/object/IF-MIB/ifInOctets/" in (tmp_path / "oid/1.3.6.1.2.1.2.2.1.10/index.html").read_text()
+
+
+def test_vendor_page_shows_enterprise_oid_usage_and_oses(tmp_path):
+    a = Module("CISCO-A-MIB", "cisco", "cisco/CISCO-A-MIB", "pysmi",
+               objects=[Obj("aRoot", "1.3.6.1.4.1.9.9.1", "identity"), Obj("aVal", "1.3.6.1.4.1.9.9.1.1", "scalar")])
+    b = Module("CISCO-B-MIB", "cisco", "cisco/CISCO-B-MIB", "pysmi",
+               objects=[Obj("bRoot", "1.3.6.1.4.1.9.9.2", "identity")])
+    mods = [a, b]
+    usage = Usage(objects={a.id: {"aVal"}}, by_ref={a.id},
+                  os_dirs={"ios": {"cisco"}, "nxos": {"cisco"}, "junos": {"juniper"}})
+    render_site(tmp_path, mods, SymbolTable(mods), {a.id: "Cisco", b.id: "Cisco"}, {a.id: {"aVal": [{"v": "1", "t": "Gauge32", "i": "0", "f": "sw1"}]}},
+                SiteConfig("https://x.test", "a", "d"), jobs=1, usage=usage)
+    page = canon((tmp_path / "vendors/cisco/index.html").read_text())
+    assert "<title>Cisco SNMP MIBs and OIDs | LibreNMS</title>" in page
+    assert ("Cisco has 2 SNMP MIBs in LibreNMS, under the IANA private enterprise OID 1.3.6.1.4.1.9. "
+            "LibreNMS polls 1 of them. 2 LibreNMS device OSes read MIBs from this folder. "
+            "1 has example values recorded from test devices.") in page
+    assert "<code>ios</code>" in page and "<code>nxos</code>" in page and "junos" not in page
+    assert "Most used by LibreNMS" in page and '<a href="/mib/cisco/CISCO-A-MIB/">CISCO-A-MIB</a>' in page
+
+
+def test_vendor_rename_leaves_a_redirect_and_is_listed(tmp_path):
+    import json
+    m = Module("C-MIB", "cisco", "cisco/C-MIB", "pysmi", objects=[Obj("c", "1.3.6.1.4.1.9.1", "node")])
+    render_site(tmp_path, [m], SymbolTable([m]), {m.id: "Cisco"}, {}, SiteConfig("https://x.test", "a", "d"),
+                jobs=1, vendor_redirects={"ciscosystems": "cisco", "nothing": "nowhere"})
+    old = (tmp_path / "vendors/ciscosystems/index.html").read_text()
+    assert "url=/vendors/cisco/" in old and '<link rel="canonical" href="https://x.test/vendors/cisco/">' in old
+    assert not (tmp_path / "vendors/nowhere").exists()  # no such vendor page, so no redirect to it
+    listed = json.loads((tmp_path / "redirects.json").read_text())["redirects"]
+    assert {"from": "/vendors/ciscosystems/", "to": "/vendors/cisco/"} in listed
+
+
+def test_guides_about_and_oid_browser(tmp_path):
+    m = Module("IF-MIB", "_root", "IF-MIB", "pysmi", objects=[Obj("ifMIB", "1.3.6.1.2.1.31", "identity")])
+    v = Module("C-MIB", "cisco", "cisco/C-MIB", "pysmi", objects=[Obj("c", "1.3.6.1.4.1.9.9", "identity")])
+    mods = [m, v]
+    pages = render_site(tmp_path, mods, SymbolTable(mods), {m.id: "Standards (IETF)", v.id: "Cisco"}, {},
+                        SiteConfig("https://x.test", "a", "d"), jobs=1)
+    for p in ("/snmp/", "/snmp/oids/", "/snmp/mib-objects/", "/snmp/net-snmp/", "/snmp/librenms/", "/about/",
+              "/oid/", "/oid/1.3.6.1.2.1/", "/oid/1.3.6.1.4.1/", "/changes/"):
+        assert p in pages, p
+        assert (tmp_path / p.strip("/") / "index.html").exists(), p
+    oids = canon((tmp_path / "oid/1.3.6.1.2.1/index.html").read_text())
+    assert "<h1><code class=\"oid\">1.3.6.1.2.1</code>" in oids and "mib-2" in oids
+    assert '<a href="/mib/IF-MIB/">IF-MIB</a>' in oids
+    ent = canon((tmp_path / "oid/1.3.6.1.4.1/index.html").read_text())
+    assert '<a class="vcard" href="/vendors/cisco/">' in ent and "1 MIB" in ent
+    guide = canon((tmp_path / "snmp/oids/index.html").read_text())
+    assert "<h1>How to read an SNMP OID</h1>" in guide and "1.3.6.1.4.1" in guide
+    assert 'href="/snmp/net-snmp/"' in guide  # the guides link to each other
+    assert 'href="/about/"' in canon((tmp_path / "index.html").read_text())  # footer and home text
+    assert "Where the content comes from" in canon((tmp_path / "about/index.html").read_text())
+
+
+def test_changes_page_and_atom_feed(tmp_path):
+    a = Module("A-MIB", "_root", "A-MIB", "pysmi", identity={"description": "The A MIB."},
+               objects=[Obj("a", "1.3.6.1.4.1.9.1", "node")])
+    b = Module("B-MIB", "_root", "B-MIB", "pysmi", objects=[Obj("b", "1.3.6.1.4.1.9.2", "node")])
+    mods = [a, b]
+    render_site(tmp_path, mods, SymbolTable(mods), {}, {}, SiteConfig("https://x.test", "sha", "d"), jobs=1,
+                modified={a.id: "2026-02-03", b.id: "2025-01-01"})
+    page = canon((tmp_path / "changes/index.html").read_text())
+    assert page.index("2026-02-03") < page.index("2025-01-01")  # newest first
+    assert '<a href="/mib/A-MIB/">A-MIB</a>' in page and "The A MIB." in page
+    assert 'href="/feed.xml"' in page
+    feed = (tmp_path / "feed.xml").read_text()
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(feed)
+    ns = {"a": "http://www.w3.org/2005/Atom"}
+    assert root.findtext("a:updated", namespaces=ns) == "2026-02-03T00:00:00Z"
+    titles = [e.findtext("a:title", namespaces=ns) for e in root.findall("a:entry", ns)]
+    assert titles == ["A-MIB", "B-MIB"]
+    assert root.findall("a:entry/a:link", ns)[0].get("href") == "https://x.test/mib/A-MIB/"
+    assert 'type="application/atom+xml"' in canon((tmp_path / "index.html").read_text())
+
+
+def test_sitemap_index_covers_every_section(tmp_path):
+    import xml.etree.ElementTree as ET
+    m = _if_mib()
+    pages = render_site(tmp_path, [m], SymbolTable([m]), {m.id: "Standards (IETF)"}, {},
+                        SiteConfig("https://x.test", "a", "d"), jobs=1)
+    sm = "{http://www.sitemaps.org/schemas/sitemap/0.9}"
+    index = ET.fromstring((tmp_path / "sitemap.xml").read_text())
+    files = [e.findtext(f"{sm}loc").rsplit("/", 1)[1] for e in index.findall(f"{sm}sitemap")]
+    assert files == ["sitemap-core.xml", "sitemap-mibs.xml", "sitemap-vendors.xml", "sitemap-objects.xml"]
+    listed = set()
+    for f in files:
+        for u in ET.fromstring((tmp_path / f).read_text()).findall(f"{sm}url"):
+            listed.add(u.findtext(f"{sm}loc").replace("https://x.test", ""))
+    assert listed == set(pages)
+    assert "Sitemap: https://x.test/sitemap.xml" in (tmp_path / "robots.txt").read_text()
+
+
+def test_sitemaps_are_split_when_a_section_is_long(tmp_path):
+    from mibsite.render import write_sitemaps
+    cfg = SiteConfig("https://x.test", "a", "d")
+    files = write_sitemaps(tmp_path, cfg, [("objects", [f"/object/M/o{i}/" for i in range(5)])],
+                           {"/object/M/o1/": "2026-01-01"}, chunk=2)
+    assert files == ["sitemap-objects-1.xml", "sitemap-objects-2.xml", "sitemap-objects-3.xml"]
+    assert "<lastmod>2026-01-01</lastmod>" in (tmp_path / "sitemap-objects-1.xml").read_text()
+    index = (tmp_path / "sitemap.xml").read_text()
+    assert index.count("<sitemap>") == 3 and "sitemap-objects-3.xml</loc></sitemap>" in index

@@ -1,0 +1,4 @@
+{# Links to the guide pages, shown at the foot of every guide and on the home page. #}
+{% macro guide_links(guides, here="") %}
+<ul class="guides">{% for path, _t, title, description in guides %}{% if path != here %}<li><a href="{{ root }}{{ path }}">{{ title }}</a><span>{{ description }}</span></li>{% endif %}{% endfor %}</ul>
+{% endmacro %}

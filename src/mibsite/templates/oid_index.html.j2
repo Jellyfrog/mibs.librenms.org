@@ -1,0 +1,25 @@
+{% extends "base.html.j2" %}
+{% block title %}Browse the SNMP OID tree | LibreNMS{% endblock %}
+{% block description %}The branches of the SNMP OID tree, from 1.3.6.1 down: the standard mib-2 MIBs, the IANA enterprise numbers of each vendor, and which MIBs live under each branch.{% endblock %}
+{% block head %}
+{{ jsonld.collection(cfg, "The SNMP OID tree", self.description(), path) }}
+{{ jsonld.breadcrumbs(cfg, [("OID tree", path)]) }}
+{% endblock %}
+{% block main %}
+<h1>The SNMP OID tree</h1>
+<p class="muted">Every OID is a path down one global tree. These are the branches the MIBs on this site live under.</p>
+<section class="card">
+  <h2>The arcs above every MIB</h2>
+  <table class="stats"><thead><tr><th>OID</th><th>Name</th></tr></thead><tbody>
+  {% for oid, name in names.items() %}<tr><td><code>{{ oid }}</code></td><td>{% if oid in branches %}<a href="{{ root }}/oid/{{ oid }}/">{{ name }}</a>{% else %}{{ name }}{% endif %}</td></tr>{% endfor %}
+  </tbody></table>
+</section>
+<section class="card">
+  <h2>Branches on this site</h2>
+  <ul class="objlist">{% for b in branches %}<li><a href="{{ root }}/oid/{{ b }}/"><code>{{ b }}</code></a> {{ names.get(b, "") }}</li>{% endfor %}</ul>
+</section>
+<section class="card">
+  <h2>Look up a numeric OID</h2>
+  <p>Put any OID after <code>/oid/</code> and you land on the object that defines it, for the objects that have a page: <a href="{{ root }}/oid/1.3.6.1.2.1.2.2.1.10/"><code>/oid/1.3.6.1.2.1.2.2.1.10/</code></a>. <a href="{{ root }}/search/">Search</a> takes any OID, including an instance OID from an <code>snmpwalk</code> output, and finds the object above it. If you are not sure what the arcs mean, start with <a href="{{ root }}/snmp/oids/">how to read an OID</a>.</p>
+</section>
+{% endblock %}

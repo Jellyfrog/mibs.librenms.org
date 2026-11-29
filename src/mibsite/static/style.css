@@ -141,6 +141,31 @@ table.imports td{overflow-wrap:anywhere;color:var(--muted)}table.imports td a{co
 .ex td:first-child{white-space:normal;min-width:8em;max-width:40em}.ex td:first-child code{word-break:break-word;color:var(--text);font-size:13px}
 .ex td:nth-child(2),.ex td:nth-child(3) code{color:var(--muted)}
 
+/* object pages, guides, the OID browser and the changes list */
+.obj .summary .intro,.prose p{max-width:860px}
+.pill.kind{background:var(--code);color:var(--muted)}
+.oid{font-size:1em;overflow-wrap:anywhere}
+.small{font-size:13px}
+.objlist{margin:0;padding:0;list-style:none;columns:360px;column-gap:28px}
+.objlist li{break-inside:avoid;line-height:1.7;overflow-wrap:anywhere;padding:1px 0}
+.objlist a{font-weight:600}.objlist code{color:var(--muted);font-size:12px}
+.objlist small{color:var(--muted);font-size:12px}.objlist span{display:block;font-size:13px;color:var(--muted)}
+.enums{margin:0;padding:0;list-style:none;columns:200px;column-gap:24px}
+.enums li{break-inside:avoid;line-height:1.7}.enums code{display:inline-block;min-width:2.4em;color:var(--muted)}
+.guides{margin:0;padding:0;list-style:none;display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px 28px}
+.guides a{font-weight:600}.guides span{display:block;font-size:14px;color:var(--muted);margin-top:2px}
+.kinds{display:grid;grid-template-columns:max-content 1fr;gap:8px 20px;margin:0}
+.kinds dt{white-space:nowrap;font-weight:600}.kinds dd{margin:0}
+.kinds dt i{font-style:normal;display:inline-flex;align-items:center;justify-content:center;width:22px;height:20px;
+  margin-right:6px;font-size:11px;font-weight:700;border-radius:4px;background:var(--code);color:var(--muted)}
+.prose section p+p{margin-top:12px}.prose ul,.prose ol{max-width:860px;margin:0;padding-left:22px}
+.prose li{margin:4px 0}.prose .cmd{max-width:860px}
+.prose a,.about a,.intro a,footer a,.desc a,.crumbs a{text-decoration:underline;text-underline-offset:2px}
+.fnav{display:flex;flex-wrap:wrap;gap:8px 20px;margin:0 0 10px;font-weight:500}
+.fnav a{color:var(--text)}.fnav a:hover{color:var(--red)}
+footer p{margin:0}
+@media (max-width:640px){.kinds{grid-template-columns:1fr;gap:2px 0}.kinds dd{margin-bottom:8px}}
+
 @media (max-width:640px){
   main,.wrap{padding-left:16px;padding-right:16px}
   .top nav{order:3;width:100%}.hsearch{max-width:none;order:4;flex-basis:100%}

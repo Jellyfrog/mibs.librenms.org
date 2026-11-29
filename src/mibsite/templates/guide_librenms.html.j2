@@ -1,0 +1,49 @@
+{% extends "base.html.j2" %}
+{% from "_guides.html.j2" import guide_links %}
+{% block title %}How LibreNMS uses MIBs | LibreNMS{% endblock %}
+{% block description %}{{ summary_text }}{% endblock %}
+{% block head %}
+{{ jsonld.breadcrumbs(cfg, [("Guides", "/snmp/"), (heading, path)]) }}
+{{ jsonld.article(cfg, heading, self.description(), path, "LibreNMS", none) }}
+{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ root }}/snmp/">Guides</a> › {{ heading }}</nav>
+<h1>{{ heading }}</h1>
+<p class="muted">{{ summary_text }}</p>
+<article class="prose">
+<section class="card">
+  <h2>The MIB files are a dictionary, not a driver</h2>
+  <p>LibreNMS ships thousands of MIB files, in <code>mibs/</code> with a folder per vendor, and this site is built from exactly those files. What surprises people is that LibreNMS does not discover what to monitor by parsing them. Its support for a device comes from definitions written by hand: YAML files under <code>resources/definitions/</code> and PHP modules that name the objects to poll. The <a href="https://docs.librenms.org/Support/FAQ/" rel="nofollow">LibreNMS FAQ</a> says so directly.</p>
+  <p>So the MIBs are there to make OIDs and traps readable, and to be the reference a developer writes a definition against. Dropping a new MIB file into the folder on its own adds no graphs and no sensors.</p>
+</section>
+<section class="card">
+  <h2>What a definition looks like</h2>
+  <p>A device type in LibreNMS is an "OS". Its YAML names the MIB folder to load and the objects to read, in the <code>MIB::object</code> form, and that is the link between the files on this site and what ends up on a graph.</p>
+  <pre class="cmd"><code>mib_dir: cisco
+sysObjectID: .1.3.6.1.4.1.9.1
+...
+  data:
+    - oid: cpmCPUTotalTable
+      value: cpmCPUTotal5minRev</code></pre>
+  <p>This site reads those definitions too. When a MIB page says LibreNMS polls some of its objects, or a vendor page lists the device OSes that read the folder, that comes from scanning the same YAML and PHP. The <a href="{{ root }}/stats/">statistics page</a> totals it up: of the MIBs here, a minority are referenced at all, and the ones that are tend to be referenced heavily.</p>
+</section>
+<section class="card">
+  <h2>Adding support for a device</h2>
+  <ol>
+    <li>Find the objects you want on this site, by name or by OID, and confirm the device answers for them with <code>snmpwalk</code>.</li>
+    <li>Put the vendor's MIB file in the right folder if it is not already there, named after the module inside it.</li>
+    <li>Write or extend the OS definition that names those objects. The LibreNMS docs walk through this in <a href="https://docs.librenms.org/Developing/Support-New-OS/" rel="nofollow">Support new OS</a> and <a href="https://docs.librenms.org/Developing/os/Initial-Detection/" rel="nofollow">Initial detection</a>.</li>
+    <li>Capture an <code>snmprec</code> recording of the device for the test suite. Those recordings are also where the example values on this site come from, which is why a well-tested MIB here shows real data.</li>
+  </ol>
+</section>
+<section class="card">
+  <h2>Traps are the exception</h2>
+  <p>Trap handling does read MIBs: to turn an incoming trap OID into a readable event you need the MIB that defines the notification, which is one reason the files are shipped at all. The <a href="https://docs.librenms.org/Extensions/SNMP-Trap-Handler/" rel="nofollow">trap handler documentation</a> covers the setup. Every MIB page here lists its notifications, and each notification's own page lists the objects the trap carries.</p>
+</section>
+<section class="card">
+  <h2>About the files on this site</h2>
+  <p>The MIBs come from the LibreNMS repository at the commit named in the footer, rebuilt automatically whenever those files change. Each MIB stays the copyright of its owner; LibreNMS redistributes them to make its monitoring readable, and this site renders them. If a MIB here is out of date or missing, the fix belongs in the <a href="https://github.com/librenms/librenms/tree/master/mibs" rel="nofollow">LibreNMS repository</a>, and it shows up here on the next build.</p>
+</section>
+<section class="card"><h2>Keep reading</h2>{{ guide_links(guides, path) }}</section>
+</article>
+{% endblock %}

@@ -17,6 +17,158 @@ _STANDARDS = [
 ]
 
 
+# Display names for the vendors this site names itself, by IANA enterprise number. IANA records the registrant's
+# legal name ("HUAWEI Technology Co.,Ltd", "F5 Labs, Inc.", "American Power Conversion Corp."), sometimes with a
+# former owner in it ("Nokia (Formerly 'Alcatel-Lucent')"), and it edits those entries from time to time. A slug
+# derived from that name both reads badly and moves the page's URL whenever IANA touches the entry, so the
+# vendors people search for are named here instead; every other vendor keeps its IANA name. Two numbers may
+# share a name on purpose: their MIBs then share one page.
+ALIASES: dict[int, str] = {
+    2: "IBM",
+    9: "Cisco",
+    11: "HP",
+    43: "3Com",
+    52: "Enterasys Networks",
+    116: "Hitachi",
+    161: "Motorola",
+    171: "D-Link",
+    193: "Ericsson",
+    207: "Allied Telesis",
+    232: "Compaq",
+    259: "Accton Technology",
+    318: "APC",
+    476: "Vertiv",
+    534: "Eaton",
+    562: "Nortel",
+    664: "Adtran",
+    674: "Dell",
+    738: "BATM Advanced Communications",
+    789: "NetApp",
+    850: "Tripp Lite",
+    868: "Transition Networks",
+    890: "Zyxel",
+    935: "Phoenixtec Power",
+    1027: "Mitel",
+    1038: "Sagemcom",
+    1139: "EMC",
+    1271: "Ciena",
+    1286: "ECI Telecom",
+    1429: "Scientific-Atlanta",
+    1588: "Brocade",
+    1872: "Alteon Networks",
+    1887: "Albis Technologies",
+    1916: "Extreme Networks",
+    1991: "Brocade (Foundry)",
+    2011: "Huawei",
+    2021: "UCD-SNMP",
+    2272: "Nortel",
+    2352: "Ericsson (Redback)",
+    2356: "LANCOM Systems",
+    2509: "Aviat Networks",
+    2544: "ADVA",
+    2566: "Rohde & Schwarz",
+    2606: "Rittal",
+    2620: "Check Point",
+    2636: "Juniper Networks",
+    3097: "WatchGuard",
+    3181: "Microsens",
+    3224: "NetScreen",
+    3373: "SIAE Microelettronica",
+    3375: "F5",
+    3570: "Tait Communications",
+    3652: "Pan Dacom Direkt",
+    3764: "Quantum",
+    3902: "ZTE",
+    3955: "Linksys",
+    4115: "Arris",
+    4329: "Siemens",
+    4413: "Broadcom",
+    4467: "Fibrolan",
+    4515: "PacketLight Networks",
+    4526: "Netgear",
+    4874: "Juniper Networks (Unisphere)",
+    4881: "Ruijie Networks",
+    5003: "AudioCodes",
+    5040: "Wiesemann & Theis",
+    5504: "Zhone",
+    5951: "Citrix NetScaler",
+    6027: "Force10 Networks",
+    6296: "DASAN",
+    6302: "Vertiv",
+    6321: "Calix",
+    6486: "Alcatel-Lucent Enterprise",
+    6527: "Nokia",
+    6574: "Synology",
+    6876: "VMware",
+    6889: "Avaya",
+    7262: "DragonWave",
+    7571: "SAF Tehnika",
+    7800: "Premier Network",
+    8072: "net-snmp",
+    8691: "Moxa",
+    8708: "Nokia (Lumentis)",
+    8741: "SonicWall",
+    8744: "Colubris Networks",
+    8886: "Raisecom",
+    9303: "Waystream",
+    9304: "Connection Technology Systems",
+    10297: "Advantech",
+    10876: "Supermicro",
+    11256: "Stormshield",
+    11863: "TP-Link",
+    12148: "Eltek Energy",
+    12356: "Fortinet",
+    12394: "Alvarion",
+    12740: "EqualLogic",
+    13315: "BlueCat Networks",
+    13464: "GCOM Technologies",
+    13742: "Raritan",
+    14179: "Airespace",
+    14817: "4RF",
+    14823: "Aruba",
+    14988: "MikroTik",
+    15004: "RuggedCom",
+    15397: "Sandvine",
+    15983: "Meru Networks",
+    16174: "Sensatronics",
+    16177: "Westermo",
+    17713: "Cambium Networks",
+    19046: "Lenovo",
+    20916: "AVTECH Software",
+    21239: "Geist",
+    21296: "Infinera",
+    21796: "HW group",
+    21839: "ALAXALA Networks",
+    22610: "A10 Networks",
+    23695: "Peplink",
+    25049: "Opengear",
+    25053: "Ruckus",
+    25461: "Palo Alto Networks",
+    25506: "H3C",
+    26928: "Aerohive Networks",
+    28507: "Gude",
+    28557: "Hillstone Networks",
+    30065: "Arista Networks",
+    30140: "Advantech Czech",
+    30826: "SmartOptics",
+    34592: "C-Data",
+    34774: "Huawei Symantec",
+    35265: "Eltex",
+    36673: "IP Infusion",
+    39406: "Benu Networks",
+    40310: "Cumulus Networks",
+    41112: "Ubiquiti",
+    41916: "Viptela",
+    42359: "Versa Networks",
+    42397: "Grandstream",
+    46262: "Zscaler",
+    47196: "HPE",
+    48690: "Teltonika",
+    49622: "ASRock Rack",
+    52642: "FS.com",
+}
+
+
 def parse_enterprise_numbers(text: str) -> dict[int, str]:
     lines = text.splitlines()
     result: dict[int, str] = {}
@@ -57,11 +209,34 @@ def enterprise_number(oid: str | None) -> int | None:
     return None
 
 
+def enterprise_name(oid: str | None, enterprises: dict[int, str]) -> str | None:
+    """The vendor name for a root OID under 1.3.6.1.4.1.N: this site's name for N, else IANA's."""
+    n = enterprise_number(oid)
+    if n is None:
+        return None
+    return ALIASES.get(n) or enterprises.get(n)
+
+
+def legacy_slugs(modules: list[Module], enterprises: dict[int, str]) -> dict[str, str]:
+    """Slug of the IANA name -> slug this site uses, for every renamed vendor among `modules`. The URL the
+    page would have had under the IANA name keeps working, as a redirect, and follows IANA's own edits."""
+    out: dict[str, str] = {}
+    for m in sorted(modules, key=lambda x: x.id):
+        n = enterprise_number(module_root_oid(m))
+        if n is None or n not in ALIASES or n not in enterprises:
+            continue
+        old, new = slugify(enterprises[n]), slugify(ALIASES[n])
+        # two numbers can share an IANA name; the lowest target wins, so the redirect never flaps
+        if old != new and new < out.get(old, new + "z"):
+            out[old] = new
+    return out
+
+
 def classify(m: Module, enterprises: dict[int, str]) -> str:
     root = module_root_oid(m)
     if root:
-        if (n := enterprise_number(root)) in enterprises:
-            return enterprises[n]
+        if name := enterprise_name(root, enterprises):
+            return name
         for prefix, label in _STANDARDS:
             if (root + ".").startswith(prefix):
                 return label

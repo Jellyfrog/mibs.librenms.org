@@ -54,3 +54,23 @@ def article(cfg, headline: str, description: str, path: str, about: str, modifie
     if modified:
         data["dateModified"] = modified
     return ld(data)
+
+
+def term(cfg, name: str, description: str, path: str, mib: str, mib_path: str, modified: str | None) -> Markup:
+    """One MIB object. DefinedTerm in the MIB's DefinedTermSet: what the object is, a term defined by a
+    vocabulary, rather than an article about it."""
+    data = {"@context": CONTEXT, "@type": "DefinedTerm", "name": name, "description": description,
+            "url": cfg.base_url + path, "inDefinedTermSet": {
+                "@type": "DefinedTermSet", "name": mib, "url": cfg.base_url + mib_path},
+            "publisher": {"@id": ORG_ID}, "inLanguage": "en"}
+    if modified:
+        data["dateModified"] = modified
+    return ld(data)
+
+
+def feed_entries(cfg, items: list[dict]) -> Markup:
+    """The changes page as an ItemList, in the order it shows."""
+    return ld({"@context": CONTEXT, "@type": "ItemList", "itemListOrder": "https://schema.org/ItemListOrderDescending",
+               "numberOfItems": len(items), "itemListElement": [
+                   {"@type": "ListItem", "position": i, "name": x["name"], "url": cfg.base_url + x["url"]}
+                   for i, x in enumerate(items, 1)]})

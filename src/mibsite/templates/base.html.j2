@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{% block title %}LibreNMS MIB Browser{% endblock %}</title>
+<title>{% block title %}LibreNMS MIB Browser – SNMP MIBs, OIDs and objects{% endblock %}</title>
 <meta name="description" content="{% block description %}All SNMP MIBs in LibreNMS: OID trees, object types, descriptions and example values from test devices.{% endblock %}">
 <link rel="canonical" href="{{ cfg.base_url }}{{ path }}">
 <meta property="og:type" content="website">
@@ -13,6 +13,7 @@
 <meta property="og:url" content="{{ cfg.base_url }}{{ path }}">
 <meta name="twitter:card" content="summary">
 <link rel="icon" href="{{ root }}/assets/favicon.ico">
+<link rel="alternate" type="application/atom+xml" title="Recently changed MIBs" href="{{ root }}/feed.xml">
 <link rel="stylesheet" href="{{ root }}/assets/style.css?v={{ asset_v }}">
 <script>try{var t=localStorage.getItem("theme");if(t)document.documentElement.dataset.theme=t}catch(e){}</script>
 {% block head %}{% endblock %}
@@ -25,7 +26,10 @@
   <button class="theme" type="button" aria-label="Change the color theme"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg></button>
 </div></header>
 <main>{% block main %}{% endblock %}</main>
-<footer><div class="wrap">This site uses the MIB files from <a href="https://github.com/librenms/librenms/tree/{{ cfg.librenms_sha }}/mibs">LibreNMS {{ cfg.librenms_sha[:7] }}</a>. Each MIB is the copyright of its owner. Updated {{ cfg.build_date }}. <a href="https://github.com/librenms/mibs.librenms.org">Source code of this site</a>.</div></footer>
+<footer><div class="wrap">
+<nav class="fnav" aria-label="Footer"><a href="{{ root }}/about/">About</a><a href="{{ root }}/snmp/">Guides</a><a href="{{ root }}/oid/">OID tree</a><a href="{{ root }}/changes/">Recent changes</a><a href="{{ root }}/stats/">Statistics</a><a href="{{ root }}/search/">Search</a></nav>
+<p>This site uses the MIB files from <a href="https://github.com/librenms/librenms/tree/{{ cfg.librenms_sha }}/mibs">LibreNMS {{ cfg.librenms_sha[:7] }}</a>. Each MIB is the copyright of its owner. Updated {{ cfg.build_date }}. <a href="https://github.com/librenms/mibs.librenms.org">Source code of this site</a>.</p>
+</div></footer>
 <script src="{{ root }}/assets/search.js?v={{ asset_v }}" defer></script>
 <script src="{{ root }}/assets/site.js?v={{ asset_v }}" defer></script>
 {% block scripts %}{% endblock %}

@@ -1,0 +1,54 @@
+{% extends "base.html.j2" %}
+{# One SNMP object: what it means, its OID and type, where it sits in the tree, and how to query it. #}
+{% block title %}{{ o.name }} – {{ o.oid }} – {{ m.name }} | LibreNMS{% endblock %}
+{% block description %}{{ description }}{% endblock %}
+{% block head %}
+{{ jsonld.breadcrumbs(cfg, [("MIBs", "/mibs/"), (vendor, "/vendors/" ~ vendor_slug ~ "/"), (m.name, m.url), (o.name, path)]) }}
+{{ jsonld.term(cfg, o.name, description, path, m.name, m.url, modified) }}
+{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ root }}/mibs/">MIBs</a> › <a href="{{ root }}/vendors/{{ vendor_slug }}/">{{ vendor }}</a> › <a href="{{ root }}{{ m.url }}">{{ m.name }}</a> › {{ o.name }}</nav>
+<article class="obj">
+<section class="card summary">
+  <div class="title"><h1>{{ o.name }}</h1><span class="pill kind">{{ KIND_LABEL.get(o.kind, o.kind) }}</span>{% if o.status and o.status != "current" %}<span class="pill st">{{ o.status }}</span>{% endif %}</div>
+  <p class="intro">{{ intro }}</p>
+  {% if o.description %}<pre class="desc lead">{{ o.description }}</pre>{% endif %}
+  <div class="summary-grid"><div>
+  <dl class="meta">
+    <dt>OID</dt><dd><code class="oid">{{ o.oid }}</code></dd>
+    <dt>MIB</dt><dd><a href="{{ root }}{{ m.url }}">{{ m.name }}</a> <small>(<a href="{{ root }}{{ m.url }}#{{ o.name }}">in the OID tree</a>)</small></dd>
+    <dt>Vendor</dt><dd><a href="{{ root }}/vendors/{{ vendor_slug }}/">{{ vendor }}</a></dd>
+    {% if o.syntax %}<dt>Type</dt><dd><span class="syn">{{ o.syntax|type_link(type_links, root ~ m.url) }}</span></dd>{% endif %}
+    {% if o.access %}<dt>Access</dt><dd>{{ o.access }}</dd>{% endif %}
+    {% if o.status %}<dt>Status</dt><dd>{{ o.status }}</dd>{% endif %}
+    {% if o.units %}<dt>Units</dt><dd>{{ o.units }}</dd>{% endif %}
+    {% if o.indexes %}<dt>Index</dt><dd>{% for i in o.indexes %}{{ link(i) }}{% if not loop.last %}, {% endif %}{% endfor %}</dd>{% endif %}
+    {% if o.augments %}<dt>Augments</dt><dd>{{ link(o.augments) }}</dd>{% endif %}
+    {% if parent %}<dt>Parent</dt><dd>{{ link(parent.name) }} <small><code>{{ parent.oid }}</code></small></dd>{% endif %}
+    {% if modified %}<dt>MIB last changed</dt><dd><time datetime="{{ modified }}">{{ modified }}</time></dd>{% endif %}
+  </dl>
+  </div><div>
+  {% for c in commands %}<pre class="cmd"><code>{{ c }}</code></pre>{% endfor %}
+  {% if type_note %}<p class="muted small">{{ type_note }}</p>{% endif %}
+  </div></div>
+</section>
+
+{% if o.enums %}<section class="card"><h2>Values</h2><ul class="enums">{% for k, v in o.enums.items() %}<li><code>{{ v }}</code> {{ k }}</li>{% endfor %}</ul></section>{% endif %}
+
+{% if o.objects %}<section class="card"><h2>Objects in {{ o.name }}</h2><ul class="cols">{% for i in o.objects %}<li>{{ link(i) }}</li>{% endfor %}</ul></section>{% endif %}
+
+{% if examples %}<section class="card"><h2>Example values</h2>
+<p class="muted">Recorded from the devices in the LibreNMS test data.</p>
+<div class="ex"><table><thead><tr><th>Value</th><th>Type</th><th>Instance</th><th>Device</th></tr></thead><tbody>
+{% for e in examples %}<tr><td><code>{{ e.v|enum_label(o.enums) }}</code></td><td>{{ e.t }}</td><td><code>.{{ e.i }}</code></td><td><a href="{{ snmprec }}{{ e.f|urlencode }}.snmprec" rel="nofollow">{{ e.f }}</a></td></tr>{% endfor %}
+</tbody></table></div></section>{% endif %}
+
+{% if children %}<section class="card"><h2>{% if o.kind in ("table", "row") %}Columns{% else %}Below {{ o.name }}{% endif %}</h2>
+<ul class="objlist">{% for c in children %}<li>{{ link(c.name) }} <code>{{ c.oid }}</code>{% if c.syntax %} <span class="syn">{{ c.syntax }}</span>{% endif %}</li>{% endfor %}</ul>
+{% if more_children %}<p><a href="{{ root }}{{ m.url }}#{{ o.name }}">All {{ "{:,}".format(more_children) }} objects below {{ o.name }} in the OID tree →</a></p>{% endif %}</section>{% endif %}
+
+{% if siblings %}<section class="card"><h2>{% if parent %}Other objects in {{ parent.name }}{% else %}Other objects in {{ m.name }}{% endif %}</h2>
+<ul class="objlist">{% for c in siblings %}<li>{{ link(c.name) }} <code>{{ c.oid }}</code></li>{% endfor %}</ul>
+{% if more_siblings %}<p><a href="{{ root }}{{ m.url }}#{{ parent.name if parent else o.name }}">All {{ "{:,}".format(more_siblings) }} in the OID tree →</a></p>{% endif %}</section>{% endif %}
+</article>
+{% endblock %}

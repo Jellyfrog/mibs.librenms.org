@@ -1,0 +1,90 @@
+"""Pages for single MIB objects (/object/<MIB>/<name>/) and the OID aliases that point at them.
+
+People search for an object name ("ifInOctets") or a numeric OID ("1.3.6.1.2.1.2.2.1.10"), not for the MIB
+that defines it. A MIB page answers both, but only inside a table row that a search engine cannot show as a
+result, so each object worth finding also gets a page of its own.
+
+Not every object can: the MIBs hold over a million, and GitHub Pages caps the site at 1 GB. `select()` picks
+them in order of how likely someone is to look one up, and stops at MAX_PAGES.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+
+from .model import Module
+from .symbols import oid_key
+from .usage import Usage
+
+# How many objects get a page. The budget is GitHub Pages' 1 GB: a MIB page averages ~85 KB and an object
+# page ~5 KB, so 40,000 of them is about a fifth of the site. `mibsite build --object-pages N` overrides it.
+MAX_PAGES = 40_000
+# kinds that hold or describe data; a plain node or an identity is a branch of the tree, not something to look up
+PAGE_KINDS = ("scalar", "column", "table", "row", "notification")
+
+
+def _standard(vendor: str) -> bool:
+    return vendor.startswith("Standards (")
+
+
+def select(mods: list[Module], vendors: dict[str, str], usage: Usage, examples: dict,
+           cap: int = MAX_PAGES) -> dict[str, set[str]]:
+    """Module id -> names of its objects that get a page, in priority order until `cap` is reached:
+
+    1. objects LibreNMS polls (the ones its users see in graphs, and look up by name),
+    2. every object of a standard MIB (IF-MIB, ENTITY-MIB, the RFC MIBs: the most searched names there are),
+    3. objects with an example value recorded from a test device (the page can show real data),
+    4. tables, rows and notifications of the MIBs LibreNMS uses, then of every MIB (the entry points people
+       walk a subtree from),
+    5. whatever is left, MIB by MIB.
+    """
+    by_id = {m.id: m for m in mods}
+    kinds = {m.id: {o.name: o.kind for o in m.objects if o.oid and o.kind in PAGE_KINDS}
+             for m in mods if m.shows_objects}
+    picked: dict[str, set[str]] = defaultdict(set)
+    budget = cap
+
+    def take(mid: str, names) -> None:
+        nonlocal budget
+        allowed = kinds.get(mid) or {}
+        for name in names:
+            if budget <= 0:
+                return
+            if name in allowed and name not in picked[mid]:
+                picked[mid].add(name)
+                budget -= 1
+
+    def by_oid(mid: str, names) -> list[str]:
+        """A MIB's objects in tree order, so a cut-off mid-MIB keeps the top of the tree."""
+        order = {o.name: oid_key(o.oid) for o in by_id[mid].objects if o.oid}
+        return sorted(names, key=lambda n: (order.get(n, ()), n))
+
+    for mid in sorted(usage.objects, key=lambda i: (-len(usage.objects[i]), i)):
+        if mid in by_id:
+            take(mid, by_oid(mid, usage.objects[mid]))
+    for m in mods:
+        if _standard(vendors.get(m.id, "")):
+            take(m.id, by_oid(m.id, kinds.get(m.id, {})))
+    for mid, values in sorted(examples.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if mid in by_id:
+            take(mid, by_oid(mid, values))
+    for group in (usage.modules, {m.id for m in mods}):
+        for mid in sorted(group):
+            if mid in by_id:
+                take(mid, by_oid(mid, [n for n, k in (kinds.get(mid) or {}).items()
+                                       if k in ("table", "row", "notification")]))
+    for m in mods:
+        take(m.id, by_oid(m.id, kinds.get(m.id, {})))
+    return {mid: names for mid, names in picked.items() if names}
+
+
+def object_url(m: Module, name: str) -> str:
+    return f"/object/{m.label}/{name}/"
+
+
+def oid_url(oid: str) -> str:
+    return f"/oid/{oid}/"
+
+
+def pages_of(m: Module, names: set[str]) -> dict[str, str]:
+    """Object name -> its page's URL path, for the objects of `m` that have one."""
+    return {name: object_url(m, name) for name in names}

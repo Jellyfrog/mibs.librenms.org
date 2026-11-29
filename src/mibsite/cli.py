@@ -16,13 +16,16 @@ def main(argv: list[str] | None = None) -> None:
     b.add_argument("--only", help="glob on MIB path relative to mibs/, e.g. 'cisco/*'")
     b.add_argument("--extra", type=Path, default=Path("extra-mibs"))
     b.add_argument("--cache", type=Path, default=Path(".cache"))
+    b.add_argument("--object-pages", type=int, default=None, metavar="N",
+                   help="how many objects get a page of their own (default: objects.MAX_PAGES)")
     f = sub.add_parser("fetch-extra", help="download public MIBs that LibreNMS MIBs import but do not ship")
     f.add_argument("--librenms", type=Path, default=Path(".cache/librenms"))
     f.add_argument("--extra", type=Path, default=Path("extra-mibs"))
     args = p.parse_args(argv)
     if args.cmd == "build":
         from .build import build
-        build(args.librenms, args.out, args.base_url, args.jobs, args.only, args.extra, args.cache)
+        build(args.librenms, args.out, args.base_url, args.jobs, args.only, args.extra, args.cache,
+              args.object_pages)
     else:
         from .extra import fetch_extra
         fetch_extra(args.librenms / "mibs", args.extra)

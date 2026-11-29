@@ -18,7 +18,7 @@ from .progress import phase
 from .snmprec import collect_examples
 from .symbols import SymbolTable
 from .usage import collect_usage
-from .vendors import classify, load_enterprises
+from .vendors import classify, legacy_slugs, load_enterprises
 
 
 def safe_clean(out: Path) -> None:
@@ -83,7 +83,7 @@ def restore_descriptions(modules, mibs_root: Path, extra: Path | None) -> None:
 
 
 def build(librenms: Path, out: Path, base_url: str, jobs: int, only: str | None, extra: Path | None,
-          cache: Path) -> dict:
+          cache: Path, object_pages: int | None = None) -> dict:
     t0 = time.time()
     mibs_root = librenms / "mibs"
     extra = extra if extra and extra.is_dir() else None
@@ -103,6 +103,7 @@ def build(librenms: Path, out: Path, base_url: str, jobs: int, only: str | None,
         table = SymbolTable(modules)
         enterprises = load_enterprises(cache / "iana")
         vendors = {m.id: classify(m, enterprises) for m in modules}
+        vendor_redirects = legacy_slugs(modules, enterprises)
     with phase("Collecting example values"):
         snmprec_dir = librenms / "tests" / "snmpsim"
         examples = collect_examples(snmprec_dir, table) if snmprec_dir.is_dir() else {}
@@ -117,7 +118,8 @@ def build(librenms: Path, out: Path, base_url: str, jobs: int, only: str | None,
     cfg = SiteConfig(base_url.rstrip("/"), _sha(librenms), dt.date.today().isoformat())
     safe_clean(out)
     with phase("Rendering pages"):
-        render_site(out, modules, table, vendors, examples, cfg, jobs, usage, modified)
+        caps = {"object_cap": object_pages} if object_pages is not None else {}
+        render_site(out, modules, table, vendors, examples, cfg, jobs, usage, modified, vendor_redirects, **caps)
     with phase("Writing search index"):
         write_search_index(out / "data" / "search", modules, vendors)
     stats = {"modules": len(modules), "objects": sum(len(m.objects) for m in modules),

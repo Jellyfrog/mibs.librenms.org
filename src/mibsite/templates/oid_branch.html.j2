@@ -1,0 +1,28 @@
+{% extends "base.html.j2" %}
+{% block title %}{{ b.oid }}{% if b.name %} ({{ b.name }}){% endif %} – SNMP OID branch | LibreNMS{% endblock %}
+{% block description %}OID branch {{ b.oid }}{% if b.name %}, {{ b.name }}{% endif %}: {% if b.vendors %}the vendors with the most MIBs under it, by IANA enterprise number{% else %}the {{ "{:,}".format(b.count) }} SNMP MIBs rooted under it{% endif %} in LibreNMS.{% endblock %}
+{% block head %}
+{{ jsonld.collection(cfg, b.oid ~ (" (" ~ b.name ~ ")" if b.name else "") ~ " OID branch", self.description(), path) }}
+{{ jsonld.breadcrumbs(cfg, [("OID tree", "/oid/"), (b.oid, path)]) }}
+{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ root }}/oid/">OID tree</a>{% for oid, name in b.parents %} › <code>{{ oid }}</code> {{ name }}{% endfor %} › {{ b.oid }}</nav>
+<h1><code class="oid">{{ b.oid }}</code>{% if b.name %} <span class="muted">{{ b.name }}</span>{% endif %}</h1>
+<p class="muted">{% if b.vendors %}{{ "{:,}".format(b.vendors|length + b.more_vendors) }} vendors, {{ "{:,}".format(b.count) }} MIBs.{% else %}{{ "{:,}".format(b.count) }} MIB{{ "s" if b.count != 1 }} rooted under this branch.{% endif %}</p>
+{% if b.vendors %}
+<section class="card">
+  <h2>Vendors under {{ b.oid }}</h2>
+  <p class="muted">The arc after <code>{{ b.oid }}</code> is the vendor's IANA private enterprise number.</p>
+  <ul class="vgrid">{% for v in b.vendors %}<li><a class="vcard" href="{{ root }}/vendors/{{ v.slug }}/"><b>{{ v.name }}</b><span>{{ v.count }} MIB{{ "s" if v.count != 1 }}{% if v.oid %} · <code>{{ v.oid }}</code>{% endif %}</span></a></li>{% endfor %}</ul>
+  {% if b.more_vendors %}<p>The {{ "{:,}".format(b.more_vendors) }} vendors with fewer MIBs are on <a href="{{ root }}/vendors/">the vendor index</a>.</p>{% endif %}
+</section>
+{% elif b.mibs %}
+<section class="card">
+  <h2>MIBs under {{ b.oid }}</h2>
+  <ul class="objlist">{% for m in b.mibs %}<li><a href="{{ root }}{{ m.url }}">{{ m.name }}</a> <code>{{ m.oid }}</code></li>{% endfor %}</ul>
+</section>
+{% else %}
+<section class="card"><p>No MIB on this site is rooted under this branch.</p></section>
+{% endif %}
+<section class="card"><p><a href="{{ root }}/oid/">All branches</a> · <a href="{{ root }}/snmp/oids/">How to read an OID</a> · <a href="{{ root }}/search/">Search for an OID</a></p></section>
+{% endblock %}

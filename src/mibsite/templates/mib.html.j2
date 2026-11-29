@@ -1,6 +1,6 @@
 {% extends "base.html.j2" %}
 {% from "_tree.html.j2" import node %}
-{% block title %}{{ m.name }}{% if root_oid %} ({{ root_oid }}){% endif %} – {% if vendor != "Other" %}{{ vendor }} {% endif %}SNMP MIB | LibreNMS MIB Browser{% endblock %}
+{% block title %}{{ m.name }} – SNMP MIB{% if root_oid %} ({{ root_oid }}){% endif %} | LibreNMS{% endblock %}
 {% block description %}{{ description }}{% endblock %}
 {% block head %}
 {{ jsonld.breadcrumbs(cfg, [("MIBs", "/mibs/"), (vendor, "/vendors/" ~ vendor_slug ~ "/"), (m.name, path)]) }}
@@ -34,7 +34,7 @@
 <noscript><style>.tt .dr[hidden]{display:table-row}</style></noscript>
 <div class="tt-wrap"><table class="tt">
 <thead><tr><th>Name</th><th>OID</th><th>Type</th><th>Access</th><th>Status</th>{% if examples %}<th>Example</th>{% endif %}</tr></thead>
-{% set tree_ctx = {"ex": examples, "hints": hints, "links": type_links, "snmprec": "https://github.com/librenms/librenms/blob/" ~ cfg.librenms_sha ~ "/tests/snmpsim/"} %}<tbody>{% for n in tree %}{{ node(n, tree_ctx) }}{% endfor %}</tbody>
+{% set tree_ctx = {"ex": examples, "hints": hints, "links": type_links, "pages": object_pages, "snmprec": "https://github.com/librenms/librenms/blob/" ~ cfg.librenms_sha ~ "/tests/snmpsim/"} %}<tbody>{% for n in tree %}{{ node(n, tree_ctx) }}{% endfor %}</tbody>
 </table></div>
 </section>
 {% elif too_large %}

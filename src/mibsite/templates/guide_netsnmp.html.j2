@@ -1,0 +1,58 @@
+{% extends "base.html.j2" %}
+{% from "_guides.html.j2" import guide_links %}
+{% block title %}Query a MIB with net-snmp | LibreNMS{% endblock %}
+{% block description %}{{ summary_text }}{% endblock %}
+{% block head %}
+{{ jsonld.breadcrumbs(cfg, [("Guides", "/snmp/"), (heading, path)]) }}
+{{ jsonld.article(cfg, heading, self.description(), path, "net-snmp", none) }}
+{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ root }}/snmp/">Guides</a> › {{ heading }}</nav>
+<h1>{{ heading }}</h1>
+<p class="muted">{{ summary_text }}</p>
+<article class="prose">
+<section class="card">
+  <h2>Let the tools find the MIB first</h2>
+  <p>The net-snmp commands read MIB files from a search path: the system directory, usually <code>/usr/share/snmp/mibs</code>, and <code>~/.snmp/mibs</code> for your own. A LibreNMS install already has every MIB on this site under <code>/opt/librenms/mibs</code>, in a folder per vendor.</p>
+  <p>Point the tools at a directory with <code>-M</code>, and name the module with <code>-m</code>. The leading <code>+</code> adds to the path rather than replacing it, which is what you almost always want.</p>
+  <pre class="cmd"><code>snmpwalk -M +/opt/librenms/mibs -m +IF-MIB -v2c -c &lt;community&gt; &lt;host&gt; IF-MIB::ifTable</code></pre>
+  <p>The same two options can come from the environment instead, which saves repeating them.</p>
+  <pre class="cmd"><code>export MIBDIRS=+/opt/librenms/mibs:/opt/librenms/mibs/cisco
+export MIBS=+ALL</code></pre>
+  <p><code>MIBS=+ALL</code> loads every module it can find. That is convenient and slow, and with thousands of files it prints parse warnings for MIBs you do not care about, so naming the one module you need is usually better.</p>
+</section>
+<section class="card">
+  <h2>Reading values</h2>
+  <ul>
+    <li><code>snmpget</code> fetches exactly the instances you name, so it needs the full instance OID, including the <code>.0</code> on a scalar.</li>
+    <li><code>snmpwalk</code> walks everything below an OID. Give it a table or a column and it returns every row.</li>
+    <li><code>snmpbulkwalk</code> does the same with SNMPv2c bulk requests: far fewer round trips, so prefer it on anything large.</li>
+    <li><code>snmptable</code> prints a table as a table. <code>-Ci</code> adds the index column, which is how you learn what a row's index actually is.</li>
+  </ul>
+  <pre class="cmd"><code>snmpget -v2c -c &lt;community&gt; &lt;host&gt; SNMPv2-MIB::sysUpTime.0</code></pre>
+  <pre class="cmd"><code>snmpbulkwalk -v2c -c &lt;community&gt; &lt;host&gt; IF-MIB::ifHCInOctets</code></pre>
+  <pre class="cmd"><code>snmptable -v2c -c &lt;community&gt; -Ci &lt;host&gt; IF-MIB::ifTable</code></pre>
+  <p>Output options change what you get back. <code>-On</code> prints numeric OIDs, <code>-Os</code> prints short names, <code>-Ofn</code> prints the full name, and <code>-Oqv</code> prints bare values, which is what you want when a script is reading the output.</p>
+</section>
+<section class="card">
+  <h2>Reading the MIB without a device</h2>
+  <p><code>snmptranslate</code> answers from the MIB file alone, so it works with no device and no community string. It is the fastest way to check that a MIB loaded at all.</p>
+  <pre class="cmd"><code>snmptranslate -On -IR IF-MIB::ifInOctets</code></pre>
+  <pre class="cmd"><code>snmptranslate -Td IF-MIB::ifInOctets</code></pre>
+  <pre class="cmd"><code>snmptranslate -Tp IF-MIB::ifTable</code></pre>
+  <p><code>-IR</code> looks a name up in any loaded module, so you can drop the <code>MIB::</code> prefix. <code>-Td</code> prints the object's full definition, type, access and description. <code>-Tp</code> prints the subtree as a tree, which is the same shape as the OID tree on each MIB page here. Going the other way, pass a number to get the name:</p>
+  <pre class="cmd"><code>snmptranslate -m +IF-MIB 1.3.6.1.2.1.2.2.1.10</code></pre>
+</section>
+<section class="card">
+  <h2>When it does not resolve</h2>
+  <ul>
+    <li><code>Cannot find module (SOME-MIB)</code> means the file is not on the search path, or its filename differs from the module name inside it. Check with <code>-Dparse-mibs</code> if you need to see which files it tried.</li>
+    <li>Output full of raw numbers means the module never loaded. A missing import is the usual cause: the module you asked for parsed, but something it needs did not, so load that one too.</li>
+    <li>A name that resolves to the wrong OID usually means two copies of the MIB on the path, an old one shadowing the new. Vendor folders often ship their own copy of a standard MIB.</li>
+    <li>Nothing comes back from the device although the MIB is fine. The device does not implement that object. The <a href="{{ root }}/stats/">example values</a> on this site are recorded from real devices, so they tell you what an object looks like when it is supported.</li>
+  </ul>
+  <p>Every MIB page here prints the <code>snmptranslate</code> and <code>snmpwalk</code> lines for that MIB, and every object page the <code>snmpget</code> or <code>snmpwalk</code> line for that object, with the OID already filled in. The upstream manual pages at <a href="http://www.net-snmp.org/docs/man/" rel="nofollow">net-snmp.org</a> cover the rest of the options.</p>
+</section>
+<section class="card"><h2>Keep reading</h2>{{ guide_links(guides, path) }}</section>
+</article>
+{% endblock %}

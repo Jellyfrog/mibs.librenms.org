@@ -1,5 +1,6 @@
 from mibsite.model import Module, Obj
-from mibsite.vendors import parse_enterprise_numbers, classify, slugify, module_root_oid
+from mibsite.vendors import (ALIASES, classify, legacy_slugs, module_root_oid,
+                             parse_enterprise_numbers, slugify)
 
 IANA = """PRIVATE ENTERPRISE NUMBERS
 
@@ -34,7 +35,9 @@ def _m(dir, objs, name="X-MIB"):
 
 def test_classify():
     e = parse_enterprise_numbers(IANA)
-    assert classify(_m("juniper/junos", [Obj("r", "1.3.6.1.4.1.2636.3", "identity")]), e) == "Juniper Networks, Inc."
+    # 2636 is aliased: the site names the vendor itself, IANA's legal name is not used
+    assert classify(_m("juniper/junos", [Obj("r", "1.3.6.1.4.1.2636.3", "identity")]), e) == "Juniper Networks"
+    assert classify(_m("x", [Obj("r", "1.3.6.1.4.1.424242.1", "identity")]), e) == "X"  # unknown number, no IANA entry
     assert classify(_m("_root", [Obj("ifMIB", "1.3.6.1.2.1.31", "identity")]), e) == "Standards (IETF)"
     assert classify(_m("_root", [Obj("lldp", "1.0.8802.1.1.2", "identity")]), e) == "Standards (IEEE)"
     assert classify(_m("hp", []), e) == "Hp"
@@ -51,3 +54,20 @@ def test_root_oid_prefers_identity():
 def test_slugify():
     assert slugify("Juniper Networks, Inc.") == "juniper-networks-inc"
     assert slugify("Standards (IETF)") == "standards-ietf"
+
+
+def test_aliases_are_sane():
+    assert len(ALIASES) == len({(n, name) for n, name in ALIASES.items()})
+    for n, name in ALIASES.items():
+        assert isinstance(n, int) and n > 0
+        assert name == name.strip() and slugify(name), name
+
+
+def test_legacy_slugs_follow_the_iana_name():
+    e = parse_enterprise_numbers(IANA)
+    mods = [_m("juniper", [Obj("r", "1.3.6.1.4.1.2636.3", "identity")]),
+            _m("cisco", [Obj("r", "1.3.6.1.4.1.9.1", "identity")]),
+            _m("_root", [Obj("r", "1.3.6.1.2.1.31", "identity")])]
+    # "Juniper Networks, Inc." -> juniper-networks-inc, the slug the page had before it was named "Juniper Networks"
+    assert legacy_slugs(mods, e) == {"juniper-networks-inc": "juniper-networks", "ciscosystems": "cisco"}
+    assert legacy_slugs(mods, {}) == {}  # no IANA names, so no page ever had those slugs

@@ -1,0 +1,21 @@
+{% extends "base.html.j2" %}
+{% block title %}Recently changed SNMP MIBs | LibreNMS{% endblock %}
+{% block description %}The MIB files in LibreNMS that changed most recently, newest first, with the date each one last changed. Also available as an Atom feed.{% endblock %}
+{% block head %}
+{{ jsonld.collection(cfg, "Recently changed SNMP MIBs", self.description(), path) }}
+{{ jsonld.breadcrumbs(cfg, [("Changes", path)]) }}
+{% if items %}{{ jsonld.feed_entries(cfg, items) }}{% endif %}
+{% endblock %}
+{% block main %}
+<h1>Recently changed MIBs</h1>
+<p class="muted">When each MIB file last changed in LibreNMS, newest first. <a href="{{ root }}/feed.xml">Atom feed</a>.</p>
+{% if groups %}
+{% for date, mibs in groups %}
+<section class="card group"><h2 id="d-{{ date }}"><time datetime="{{ date }}">{{ date }}</time></h2>
+<ul class="objlist">{% for m in mibs %}<li><a href="{{ root }}{{ m.url }}">{{ m.name }}</a>{% if m.vendor not in ("Other", "External") %} <small>{{ m.vendor }}</small>{% endif %}{% if m.desc %}<span>{{ m.desc }}</span>{% endif %}</li>{% endfor %}</ul>
+</section>
+{% endfor %}
+{% else %}
+<section class="card"><p>This build has no per-file dates, so there is nothing to list. A full clone of the LibreNMS repository is needed for them.</p></section>
+{% endif %}
+{% endblock %}

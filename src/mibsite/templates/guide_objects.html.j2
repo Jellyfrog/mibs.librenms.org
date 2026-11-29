@@ -1,0 +1,51 @@
+{% extends "base.html.j2" %}
+{% from "_guides.html.j2" import guide_links %}
+{% block title %}Scalars, tables and traps in a MIB | LibreNMS{% endblock %}
+{% block description %}{{ summary_text }}{% endblock %}
+{% block head %}
+{{ jsonld.breadcrumbs(cfg, [("Guides", "/snmp/"), (heading, path)]) }}
+{{ jsonld.article(cfg, heading, self.description(), path, "SNMP MIB objects", none) }}
+{% endblock %}
+{% block main %}
+<nav class="crumbs" aria-label="Breadcrumb"><a href="{{ root }}/snmp/">Guides</a> › {{ heading }}</nav>
+<h1>{{ heading }}</h1>
+<p class="muted">{{ summary_text }}</p>
+<article class="prose">
+<section class="card">
+  <h2>What a MIB file is</h2>
+  <p>A MIB module is a text file in a language called SMIv2. It opens with a <code>MODULE-IDENTITY</code> that says who wrote it and when it last changed, lists the other modules it imports, and then defines its objects. Nothing in it is data: it is the schema for data a device will return.</p>
+  <p>Every MIB page on this site shows these parts in the same order, and the OID tree in the middle is the file's definitions sorted by OID.</p>
+</section>
+<section class="card">
+  <h2>The kinds of object</h2>
+  <p>Each row of an OID tree on this site carries a letter that says which kind it is.</p>
+  <dl class="kinds">
+    <dt><i>S</i> Scalar</dt><dd>One value per device, read as the object's OID with <code>.0</code> on the end. <code>sysDescr</code> and <code>sysUpTime</code> are scalars.</dd>
+    <dt><i>T</i> Table</dt><dd>A set of rows, one per interface, sensor, disk or process. A table holds no value of its own; you walk below it.</dd>
+    <dt><i>R</i> Row</dt><dd>The entry of a table. Its <code>INDEX</code> clause names the columns whose values identify a row, and that is what the extra arcs of an instance OID encode. <code>AUGMENTS</code> instead says "one row here for each row of that other table".</dd>
+    <dt><i>C</i> Column</dt><dd>A value inside a table, read per row. <code>ifInOctets</code> is a column of <code>ifTable</code>.</dd>
+    <dt><i>!</i> Notification</dt><dd>A trap or inform: the device sends it to you when something happens, carrying the objects listed in its <code>OBJECTS</code> clause.</dd>
+    <dt><i>N</i> Node</dt><dd>A branch with nothing to read, there only to group what sits below it.</dd>
+    <dt><i>G</i> Group, <i>M</i> Compliance</dt><dd>Paperwork: which objects an implementation must support to claim conformance. Useful for reading a MIB, never polled.</dd>
+  </dl>
+</section>
+<section class="card">
+  <h2>Type, access and status</h2>
+  <p>Three clauses on an object decide how you treat the value.</p>
+  <ul>
+    <li><b>SYNTAX</b> is the type. <code>Integer32</code> and <code>Gauge32</code> are plain numbers, <code>Counter32</code> and <code>Counter64</code> only ever increase and wrap around, so you graph the difference between two reads rather than the value. <code>DisplayString</code> is text, <code>TimeTicks</code> is hundredths of a second, and an enumeration lists its allowed values with their names, as in <code>up(1)</code>, <code>down(2)</code>.</li>
+    <li><b>MAX-ACCESS</b> is the most a device may allow: <code>read-only</code>, <code>read-write</code>, <code>read-create</code>, <code>not-accessible</code> (typical for index columns) or <code>accessible-for-notify</code> (only ever sent in a trap). A device is free to be more restrictive than the MIB.</li>
+    <li><b>STATUS</b> is <code>current</code>, <code>deprecated</code> or <code>obsolete</code>. Deprecated objects usually keep working for years, but a newer object has replaced them: <code>ifInOctets</code> is a 32-bit counter that wraps in minutes on a fast link, and <code>ifHCInOctets</code> is the 64-bit object to use instead.</li>
+  </ul>
+</section>
+<section class="card">
+  <h2>Textual conventions</h2>
+  <p>A textual convention is a named type built on a base type, with its own description and often a <code>DISPLAY-HINT</code> that says how to print the value. <code>MacAddress</code> is six bytes shown as <code>1x:</code>, <code>DateAndTime</code> is eleven bytes of calendar date, <code>TruthValue</code> is <code>true(1)</code> and <code>false(2)</code>. They carry the meaning that a bare <code>OCTET STRING</code> cannot, which is why the Type column on this site links to the convention behind it, in whichever MIB defines it.</p>
+</section>
+<section class="card">
+  <h2>Imports, and MIBs that only hold types</h2>
+  <p>A MIB imports the definitions it builds on, which is why you cannot read one file in isolation: a vendor table typing a column as <code>InterfaceIndex</code> needs IF-MIB, and almost every MIB needs SNMPv2-SMI and SNMPv2-TC. Some MIBs define no objects at all and exist only to be imported. Each page lists what it imports with a link to the definition, and a "Used by" section listing the MIBs that import it.</p>
+</section>
+<section class="card"><h2>Keep reading</h2>{{ guide_links(guides, path) }}</section>
+</article>
+{% endblock %}

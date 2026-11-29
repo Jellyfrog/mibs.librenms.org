@@ -595,8 +595,12 @@ def changes(mods: list[Module], modified: dict[str, str], vendors: dict[str, str
     return items[:limit]
 
 
-def write_feed(out: Path, cfg: SiteConfig, items: list[dict]) -> None:
+FEED_ENTRIES = 50  # a feed reader wants the latest few; /changes/ shows the longer list
+
+
+def write_feed(out: Path, cfg: SiteConfig, items: list[dict], limit: int = FEED_ENTRIES) -> None:
     """Atom feed of the MIBs that changed most recently."""
+    items = items[:limit]
     def entry(x: dict) -> str:
         url = cfg.base_url + x["url"]
         return (f"<entry><title>{escape(x['name'])}</title><link href=\"{escape(url)}\"/>"

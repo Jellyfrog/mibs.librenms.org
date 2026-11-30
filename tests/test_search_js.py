@@ -143,11 +143,17 @@ def test_an_oid_many_mibs_declare_credits_the_standards_mib(tmp_path):
 @needs_node
 def test_a_half_typed_arc_finds_the_numbers_it_starts(tmp_path):
     _index(tmp_path)
-    res, = _engine(tmp_path, "1.3.6.1.4.1.441")
+    res, whole, lookalike = _engine(tmp_path, "1.3.6.1.4.1.441", "1.3.6.1.4.1.4413", "1.3.6.1.4.1.4")
     assert [v["name"] for v in res["vendors"]] == ["Broadcom"]  # 4413 starts with 441
     assert [v["oid"] for v in res["vendors"]] == ["1.3.6.1.4.1.4413"]
     assert sorted(m["name"] for m in res["mibs"]) == ["EdgeSwitch-INVENTORY-MIB", "NETGEAR-INVENTORY-MIB"]
-    assert all(m["under"] for m in res["mibs"])  # rooted under the query, not merely mentioning it
+    # 441 is a string prefix of 4413, which is how a half-typed arc finds it at all, but it is not an
+    # ancestor: those MIBs are here because their objects matched, not because they are rooted under 441
+    assert not any(m["under"] for m in res["mibs"])
+    assert all(m["under"] for m in whole["mibs"])          # the whole arc does contain them
+    # and a look-alike arc claims nothing: comparing roots as text put every MIB under 4413, 43 and 4526
+    # below 1.3.6.1.4.1.4, sorted above whatever had really matched
+    assert not any(m["under"] for m in lookalike["mibs"])
     assert [o["oid"] for o in res["objects"]][:2] == ["1.3.6.1.4.1.4413.1.1.13", "1.3.6.1.4.1.4413.1.1.13.0"]
     assert all(o["also"] == 1 for o in res["objects"])  # each declared by both MIBs, listed once
 

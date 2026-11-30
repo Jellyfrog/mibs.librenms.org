@@ -9,11 +9,13 @@
   function url(p) { return BASE + p + (INDEX_V ? "?v=" + INDEX_V : ""); }
   var ENTERPRISES = "1.3.6.1.4.1";  // overwritten from the manifest, which the build writes
   var ROOT_DIR = "_root";           // LibreNMS's top-level mibs/ folder, likewise
-  // Blocks one query may read out of an index. A block is at most 4 KB, so this is the same budget in
-  // bytes that six 50 KB blocks were: a broad prefix has to reach as far along the alphabet as it did, or
-  // it ranks an arbitrary slice of the run and misses the standards MIB further down.
-  var MAX_BLOCKS = 48;
+  // Blocks one query may read out of an index. A block is at most 4 KB, so this is the budget six 50 KB
+  // blocks were: a broad prefix has to reach as far through the run as it did, or it ranks an arbitrary
+  // slice of it -- "sta" answered out of stack and state rather than the RMON objects below, and
+  // 1.3.6.1.2.1 found 187 objects where it had found 200.
+  var MAX_BLOCKS = 75;
   var RUN_GAP = 4000;      // most unwanted bytes a request may read through to avoid another request
+  var PAGE_BATCH = 2;      // directory pages read at once: one names enough blocks for any query's budget
   var ID_DIGITS = 9;       // width an object id is padded to in the table's directory; the manifest says
   var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
   var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
@@ -154,21 +156,9 @@
     });
     return out;
   }
-  // roots.txt -> {list: [[oid, modIdx]] in arc order, rootOf: {modIdx: its root OID}}. Both are pure
-  // functions of the file, so they are built once when it is parsed rather than on every keystroke.
-  function parseRoots(text) {
-    var list = [], rootOf = {};
-    text.split("\n").forEach(function (line) {
-      if (!line) return;
-      var f = line.split("\t"), mod = +f[1];
-      list.push([f[0], mod]);
-      if (rootOf[mod] === undefined) rootOf[mod] = f[0];
-    });
-    return { list: list, rootOf: rootOf };
-  }
 
   // ---- loading ----
-  var manifest = null, loading = null, rootsLoading = null, parsed = {};
+  var manifest = null, loading = null, parsed = {};
   function getText(url) { return fetch(url).then(function (r) { return r.ok ? r.text() : ""; }).catch(function () { return ""; }); }
   function loadManifest() {
     if (!loading) loading = fetch(url("manifest.json")).then(function (r) { return r.json(); }).then(function (m) {
@@ -178,15 +168,13 @@
       if (m.idw) ID_DIGITS = m.idw;
       var root = function (r) { return r ? { keys: frontDecode(r.r), p: r.p } : { keys: [], p: [] }; };
       manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {}, oids: m.oids || [],
-                   t: root(m.t), n: root(m.n), o: root(m.o), a: root(m.a), w: root(m.w), stop: {} };
+                   t: root(m.t), n: root(m.n), o: root(m.o), a: root(m.a), w: root(m.w), stop: {},
+                   // each module's root OID by index: a numeric query needs every one of them, and they
+                   // front-code to 13 KB, so they ride in the manifest rather than in a file of their own
+                   mr: frontDecode(m.mr || "") };
       (m.stop || []).forEach(function (w) { manifest.stop[w] = true; });
     });
     return loading;
-  }
-  // only a numeric query needs these, so they are a file of their own
-  function loadRoots() {
-    if (!rootsLoading) rootsLoading = getText(url("roots.txt")).then(parseRoots);
-    return rootsLoading;
   }
   // ---- reading a packed index ----
   // An index is one file: every block, then the directory pages that say where the blocks are. The manifest
@@ -232,18 +220,29 @@
     return readChunks(name, at.map(function (i) { return [root.p[i * 2], root.p[i * 2 + 1]]; }), parsePage);
   }
 
-  // The blocks of an index that can hold what a query matches, as [blockOffset, blockLength], in order.
+  // The blocks of an index that can hold what a query matches, as [blockOffset, blockLength], in order,
+  // and never more of them than a query may read.
+  //
+  // The cap is on the pages as much as the blocks. "1.3.6.1.4.1.4" is a string prefix of 4, 43, 441, 4413
+  // and thousands more, so its run covers most of the OID index; reading every page of that run to then
+  // use the first few blocks fetched 216 KB, because the pages are neighbours and came back as one range.
+  // A page names PAGE_BLOCKS blocks, so a couple of pages always cover the budget, and the rest are read
+  // only if those turn out to hold fewer matching blocks than it.
   function lookup(name, root, q) {
     if (!ranges || !root || !root.keys.length) return Promise.resolve([]);
-    return dirPages(name, root, pickBlocks(root.keys, q)).then(function (loaded) {
-      var out = [];
-      loaded.forEach(function (page) {
-        pickBlocks(page.map(function (e) { return e[0]; }), q).forEach(function (b) {
-          out.push([page[b][1], page[b][2]]);
+    var ps = pickBlocks(root.keys, q), out = [];
+    function batch(i) {
+      if (i >= ps.length || out.length > MAX_BLOCKS) return Promise.resolve(out);
+      return dirPages(name, root, ps.slice(i, i + PAGE_BATCH)).then(function (loaded) {
+        loaded.forEach(function (page) {
+          pickBlocks(page.map(function (e) { return e[0]; }), q).forEach(function (b) {
+            out.push([page[b][1], page[b][2]]);
+          });
         });
+        return batch(i + PAGE_BATCH);
       });
-      return out;
-    });
+    }
+    return batch(0);
   }
 
   // parsed rows are cached per block, so typing more characters never re-parses one
@@ -364,20 +363,31 @@
       .sort(function (a, b) { return +a.num - +b.num; });
   }
 
-  // The MIBs an OID query concerns: those rooted at or under it (from roots.txt, which is exact even for a
+  // The MIBs an OID query concerns: those rooted at or under it (from the manifest, exact even for a
   // branch too broad to read), then those declaring the objects that were found. Returns index records in
   // display order; only the ones actually shown are turned into results, since a broad arc matches thousands.
-  function oidMibs(roots, q, rows) {
-    var rec = {}, out = [];
+  function oidMibs(q, rows) {
+    var rec = {}, out = [], mr = manifest.mr;
     function of(i) {
-      if (!rec[i]) { rec[i] = { mod: i, hits: 0, under: false }; out.push(rec[i]); }
+      if (!rec[i]) { rec[i] = { mod: i, hits: 0, under: false, oid: mr[i] || null }; out.push(rec[i]); }
       return rec[i];
     }
-    roots.list.forEach(function (r) { if (isStrPrefix(r[0], q)) of(r[1]).under = true; });
+    // A MIB is reached as text, because that is how a half-typed arc gets anywhere: "1.3.6.1.4.1.441" has
+    // to reach the MIBs rooted at 4413. It is `under` only by arc, because 1.3.6.1.4.1.9 is not an ancestor
+    // of 1.3.6.1.4.1.9694 -- comparing as text claimed 1,201 MIBs under IBM's 1.3.6.1.4.1.2 where 54
+    // belong, and 502 under 1.3.6.1.4.1.4 where none do, every one of them sorted above what had matched.
+    for (var i = 0; i < mr.length; i++) {
+      if (!mr[i]) continue;
+      if (isArcPrefix(q, mr[i])) of(i).under = true;
+      else if (isStrPrefix(mr[i], q)) of(i);
+    }
     rows.forEach(function (r) { of(r[2]).hits++; });
-    out.forEach(function (e) { e.oid = roots.rootOf[e.mod] || null; });
-    // roots.list is in arc order and the sort is stable, so equal ranks keep it
-    return out.sort(function (a, b) { return (b.under - a.under) || (b.hits - a.hits); });
+    // arc order last, so that MIBs tied on both counts come out in tree order rather than in the order the
+    // rows arrived: 1.3.6.1.4.1.9 before 1.3.6.1.4.1.10
+    return out.sort(function (a, b) {
+      return (b.under - a.under) || (b.hits - a.hits) ||
+             (a.oid && b.oid ? oidCmp(a.oid, b.oid) : 0) || (a.mod - b.mod);
+    });
   }
   function mibResult(e) {
     var m = mibOf(e.mod);
@@ -387,21 +397,27 @@
 
   function findOid(q) {
     q = q.replace(/^\./, "").replace(/\.$/, "");
-    var roots = loadRoots();   // independent of every block fetch, so it rides alongside them
     var take = [], children = [], partial = false;
-    var found = { exact: null, anc: null };
+    var found = { exact: null, anc: null }, distinct = 0, last = null;
 
     function read(rows) {
       var r = oidLookup(rows, q);
       if (r.exact && !found.exact) found.exact = r.exact;   // rows list the best MIB first
       if (r.anc && (!found.anc || r.anc[0].length > found.anc[0].length)) found.anc = r.anc;
+      // Distinct OIDs, not rows: what the page shows is one result per OID however many MIBs declare it,
+      // and rows for one OID are adjacent because the index is sorted by it. Counting rows made the stop
+      // depend on how many fit in a block, so shrinking blocks twelvefold cut 1.3.6.1.4.1.441 from 200
+      // results to 104.
+      r.children.forEach(function (c) {
+        if (c.row[0] !== last) { last = c.row[0]; distinct++; }
+      });
       children = children.concat(r.children);
     }
     // One binary search finds q, what lies below it and, because every ancestor is a string prefix of q,
     // usually the object an instance hangs off as well: it sorts just before q.
     function scan(i) {
       if (i >= take.length) return Promise.resolve();
-      if (children.length >= MAX_RESULTS) { partial = true; return Promise.resolve(); }
+      if (distinct >= MAX_RESULTS) { partial = true; return Promise.resolve(); }
       return oidBlock(take[i]).then(function (rows) { read(rows); return scan(i + 1); });
     }
     // A shallow ancestor sorts far from q, since everything under 1.3.6.1.4.1 lies between it and
@@ -418,30 +434,28 @@
       partial = blocks.length > take.length;
       return scan(0);
     }).then(function () { return probe(ancestors(q), 0); }).then(function () {
-      return roots.then(function (roots) {
-        var res = resolve(found, q);
-        children.sort(function (a, b) { return oidCmp(a.row[0], b.row[0]) || cmp(a.row[1], b.row[1]); });
-        var objects = dedupe(children, function (c) { return c.row[0]; }, function (c) {
-          var o = object(c.row[2], c.row[1], c.row[0]);
-          o.under = c.under;
-          return o;
-        });
-        var rows = children.map(function (c) { return c.row; });
-        if (res.row) rows.push(res.row);  // the MIB that defines the match belongs in the MIBs section too
-        var arc = enterpriseArc(q), vendors = oidVendors(arc), mibs = oidMibs(roots, q, rows);
-        return {
-          oid: true, query: q,
-          best: res.row ? object(res.row[2], res.row[1], res.row[0], res.instance) : null,
-          branch: res.branch ? object(res.branch[2], res.branch[1], res.branch[0]) : null,
-          enterprise: arc,
-          allUnder: objects.every(function (o) { return o.under; }),
-          text: [], 
-          vendors: vendors, mibs: mibs.slice(0, MAX_RESULTS).map(mibResult),
-          objects: objects.slice(0, MAX_RESULTS),
-          totals: { vendors: vendors.length, mibs: mibs.length, objects: objects.length, text: 0 },
-          partial: partial || objects.length > MAX_RESULTS
-        };
+      var res = resolve(found, q);
+      children.sort(function (a, b) { return oidCmp(a.row[0], b.row[0]) || cmp(a.row[1], b.row[1]); });
+      var objects = dedupe(children, function (c) { return c.row[0]; }, function (c) {
+        var o = object(c.row[2], c.row[1], c.row[0]);
+        o.under = c.under;
+        return o;
       });
+      var rows = children.map(function (c) { return c.row; });
+      if (res.row) rows.push(res.row);  // the MIB that defines the match belongs in the MIBs section too
+      var arc = enterpriseArc(q), vendors = oidVendors(arc), mibs = oidMibs(q, rows);
+      return {
+        oid: true, query: q,
+        best: res.row ? object(res.row[2], res.row[1], res.row[0], res.instance) : null,
+        branch: res.branch ? object(res.branch[2], res.branch[1], res.branch[0]) : null,
+        enterprise: arc,
+        allUnder: objects.every(function (o) { return o.under; }),
+        text: [],
+        vendors: vendors, mibs: mibs.slice(0, MAX_RESULTS).map(mibResult),
+        objects: objects.slice(0, MAX_RESULTS),
+        totals: { vendors: vendors.length, mibs: mibs.length, objects: objects.length, text: 0 },
+        partial: partial || objects.length > MAX_RESULTS
+      };
     });
   }
 
@@ -711,7 +725,7 @@
   if (typeof module !== "undefined" && module.exports) { // node (tests): the engine, over a fetch shim
     module.exports = { pickBlocks: pickBlocks, ancestors: ancestors, oidLookup: oidLookup, blockRows: blockRows,
       resolve: resolve, frontDecode: frontDecode, parseNames: parseNames, parseOids: parseOids,
-      parseRoots: parseRoots, oidCmp: oidCmp, find: find, meta: meta, li: li, section: section };
+      oidCmp: oidCmp, find: find, meta: meta, li: li, section: section };
   }
   if (typeof document === "undefined") return; // no page to wire up
 

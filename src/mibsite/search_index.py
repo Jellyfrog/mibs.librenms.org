@@ -8,8 +8,8 @@ Layout under data/search/:
                   "aw": the substring key's window, "idw": the table key's padding,
                   "stop": [words too common to index],
                   "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir,
-                  "oids": [roots a pasted fragment is completed against]}
-  roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
+                  "oids": [roots a pasted fragment is completed against],
+                  "mr": front-coded root OID of each module, in the order of "modules"}
   <x>.bin        one file per index: every block, then every directory page, each gzipped on its own.
                  A page's line is  offset TAB length TAB <shared> <rest of the block's first key>.
     n.bin  name block:      <shared> <rest of name> TAB oid-or-empty TAB modIdx[,modIdx...]
@@ -35,8 +35,9 @@ matches contiguous. It also orders a descendant before a look-alike, since "." s
 1.3.6.1.4.1.9.1 comes before 1.3.6.1.4.1.97, so a query for Cisco is answered out of Cisco. Arc order is
 restored in the browser, which sorts results for display.
 
-roots.txt is fetched only for a numeric query. It answers "which MIBs live under this OID" exactly and at
-once, which the blocks cannot for a branch whose subtree outruns what one search may read.
+"mr" answers "which MIBs live under this OID" exactly and at once, which the blocks cannot for a branch
+whose subtree outruns what one search may read, and "what is this MIB rooted at" for a MIB that merely
+declares an object under the query -- which is every MIB a query for a leaf OID finds.
 
 Two things in the OID index keep a search honest about what it found. A name is prefixed with "-" when the
 object cannot carry an instance, so a query below it is reported as an unregistered subtree rather than as
@@ -54,7 +55,6 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from .model import ROOT_DIR, Module, Obj
-from .symbols import oid_key
 from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_key, enterprise_number, module_root_oid
 
 
@@ -282,14 +282,15 @@ def text_postings(objects: list[tuple[int, Obj]], stop_share: float = STOP_SHARE
     return rows, stop
 
 
-def module_roots(mods: list[Module]) -> list[tuple[str, int]]:
-    """(root OID, module index) for every module that has one, in OID order."""
-    roots = [(oid, i) for i, m in enumerate(mods) if (oid := module_root_oid(m))]
-    return sorted(roots, key=lambda r: (oid_key(r[0]), r[1]))
+def module_roots(mods: list[Module]) -> list[str]:
+    """Each module's root OID, in manifest order, empty where it has none.
 
-
-def encode_roots(roots: list[tuple[str, int]]) -> str:
-    return "".join(f"{oid}\t{i}\n" for oid, i in roots)
+    This was a file of its own, read in full by every numeric query, because it answers two questions that
+    no other index does: which MIBs live under an OID, and what the root of a MIB is. Both are over the same
+    4,918 OIDs, and front coding them costs 13 KB -- less than half what the file cost per query -- so they
+    go in the manifest and are answered without a fetch.
+    """
+    return [module_root_oid(m) or "" for m in mods]
 
 
 def enterprise_vendors(mods: list[Module], vendors: dict[str, str]) -> dict[str, str]:
@@ -460,6 +461,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "idw": ID_DIGITS,  # width an object id is padded to in the table's directory
         "e": enterprise_vendors(mods, vendors),
         "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it
+        "mr": front_code(module_roots(mods)),  # each MIB's root OID, in this manifest's module order
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
@@ -469,6 +471,5 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     print(f"  {len(fragments):,} substring keys in {blocks_of(a_root):,} pages over {len(objects):,} objects")
     print(f"  {blocks_of(w_root):,} full-text pages, {blocks_of(t_root):,} table pages, "
           f"{len(stop)} words too common to index")
-    (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

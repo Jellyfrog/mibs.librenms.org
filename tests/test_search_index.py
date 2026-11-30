@@ -1,6 +1,7 @@
 import json
 from mibsite.model import Module, Obj
-from mibsite.search_index import (alias_entries, bare_name, boundary_suffixes, text_objects, text_postings, block_line, encode_block, encode_roots, enterprise_vendors,
+from mibsite.search_index import (bare_name, indexed_objects, substring_keys, substring_postings,
+                                  text_postings, block_line, encode_block, encode_roots, enterprise_vendors,
                                   module_roots, oid_name, pack_blocks, write_search_index)
 from mibsite.vendors import credit_rank
 
@@ -103,30 +104,35 @@ def test_oids_are_stored_in_string_order(tmp_path):
     assert oids == ["1.3.6.1.4.1.441", "1.3.6.1.4.1.4413", "1.3.6.1.4.1.442", "1.3.6.1.4.1.9"]
 
 
-def test_boundary_suffixes_are_the_fragments_people_type():
-    """A suffix keeps the name's own capitalisation and comes back with what precedes it, so the index can
-    store the name once as the two halves."""
-    assert boundary_suffixes("ifInOctets") == [("InOctets", "if"), ("Octets", "ifIn")]
-    assert boundary_suffixes("sysDescr") == [("Descr", "sys")]
-    # only the last two words: nobody searches for "phydrvstatus"
-    assert boundary_suffixes("cpqDaPhyDrvStatus") == [("DrvStatus", "cpqDaPhy"), ("Status", "cpqDaPhyDrv")]
-    assert boundary_suffixes("ifIndex") == [("Index", "if")]
-    assert boundary_suffixes("a") == [] and boundary_suffixes("FOO") == []  # nothing to split
+def test_substring_keys_are_every_fragment_of_a_name():
+    """Every position, not every word boundary. The index used to hold the suffixes starting at the last two
+    boundaries, so cpqDaPhyDrvStatus could be found from "drvstatus" but not from "qDaP", which is what
+    someone pastes off a screen."""
+    assert sorted(substring_keys("ifInOctets", window=4)) == [
+        "ctet", "ets", "fino", "ifin", "inoc", "noct", "octe", "tets"]
+    assert "trollast" in substring_keys("ctDiscoveryControlLastDeleteTime")
+    assert "qdap" in {k[:4] for k in substring_keys("cpqDaPhyDrvStatus")}
+    # the last key is the final MIN_SUBSTR characters, so no fragment a query may hold is left without one
+    assert substring_keys("abc") == {"abc"} and substring_keys("ab") == set()
+    # one object is one posting however often its name repeats a window
+    assert substring_keys("abab", window=2) == {"ab", "ba"}
 
 
 def test_every_object_is_in_the_substring_index(tmp_path):
-    """It used to stop at a byte budget, reaching about half the objects. Storing a name as a key plus what
-    precedes it, leaving out the 31-character OID and keeping only trailing words brought all of them in."""
+    """Every object of every MIB, by any fragment of its name. What makes that affordable is that a row no
+    longer carries the answer: it carries ids, which the object table resolves."""
     a = Module("A-MIB", "a", "a/A-MIB", "pysmi", objects=[Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column")])
     z = Module("Z-MIB", "z", "z/Z-MIB", "pysmi",
                objects=[Obj(f"zzObj{i:04d}Name", f"1.3.6.1.4.1.9.{i}", "scalar") for i in range(50)])
-    rows = alias_entries([a, z])
-    assert [r[1] for r in rows[:2]] == ["InOctets", "Octets"]
-    assert len(rows) == 2 + 50 * 2          # every object of every MIB, under each of its last two words
-    write_search_index(tmp_path, [a, z], {})
-    text = "".join((tmp_path / "a" / f.name).read_text() for f in sorted((tmp_path / "a").iterdir()))
-    assert "ifIn" in text and "zzObj0049" in text   # the obscure MIB is in there too
-    assert "1.3.6.1.2.1.2.2.1.10" not in text       # and no OID is stored
+    objects = indexed_objects([a, z], lambda m: m.name)
+    rows = {key: payload for key, _, payload in substring_postings(objects)}
+    assert rows["inoctets"] == "0"                    # A-MIB's one object is id 0
+    assert rows["zzobj004"] == "41,1,1,1,1,1,1,1,1,1"  # zzObj0040-0049 are ids 41-50, as the gaps between
+    assert "1.3.6.1" not in "".join(rows)             # no OID and no name is stored twice over
+    man = write_search_index(tmp_path, [a, z], {})
+    lines = [l for f in sorted((tmp_path / "a").iterdir()) for l in f.read_text().splitlines()]
+    assert len(lines) == len(rows)                    # every key written, one row each
+    assert man["aw"] == 8                             # and the window the browser must cut a query into
 
 
 def test_credit_ties_go_to_the_mib_everything_imports(tmp_path):
@@ -140,7 +146,7 @@ def test_credit_ties_go_to_the_mib_everything_imports(tmp_path):
     man = write_search_index(tmp_path, [janitza, snmpv2], vendors,
                              imported_by={snmpv2.id: 1400, janitza.id: 0})
     mods = [m[0] for m in man["modules"]]
-    row = next(line for line in (tmp_path / "a" / "0.txt").read_text().splitlines() if "sys" in line)
+    row = next(line for line in (tmp_path / "n" / "0.txt").read_text().splitlines() if "sysDescr" in line)
     first = int(row.rsplit("\t", 1)[1].split(",")[0])
     assert mods[first] == "SNMPv2-MIB", row
 
@@ -154,7 +160,7 @@ def test_only_the_words_that_filter_nothing_are_left_out():
             for i in range(20)]
     objs.append(Obj("hot", "1.3.6.1.4.1.9.99", "scalar", description="The temperature."))
     mods = [Module("M", "_root", "M", "pysmi", objects=objs)]
-    texts = text_objects(mods, lambda m: 0)
+    texts = indexed_objects(mods, lambda m: 0)
     rows, stop = text_postings(texts, stop_share=0.5, stop_min=0)
     posts = {r[0]: r[2].split(",") for r in rows}
     assert "the" in stop and "the" not in posts        # in all 21 descriptions: filters nothing
@@ -164,11 +170,11 @@ def test_only_the_words_that_filter_nothing_are_left_out():
 
 
 def test_a_name_declared_twice_in_one_mib_counts_once(tmp_path):
-    """A MIB may assign the same name to two OIDs (Obj.defined_twice). Each produced an identical substring
-    entry, so the row listed that module twice and the browser said "also in 1 other MIB" about itself."""
+    """A MIB may assign the same name to two OIDs (Obj.defined_twice). Two entries agreeing on everything a
+    row is made of must not list that module twice, or the browser says "also in 1 other MIB" about it."""
     objs = [Obj("ifInOctets", "1.3.6.1.4.1.9.1", "scalar"), Obj("ifInOctets", "1.3.6.1.4.1.9.2", "scalar")]
     write_search_index(tmp_path, [Module("D-MIB", "d", "d/D-MIB", "pysmi", objects=objs)], {})
-    for line in (tmp_path / "a" / "0.txt").read_text().splitlines():
+    for line in (tmp_path / "n" / "0.txt").read_text().splitlines():
         assert line.rsplit("\t", 1)[1] == "0", line
 
 

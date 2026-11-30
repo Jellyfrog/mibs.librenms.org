@@ -11,6 +11,8 @@
   var ROOT_DIR = "_root";           // LibreNMS's top-level mibs/ folder, likewise
   var MAX_BLOCKS = 6;      // blocks one query may fetch; a block is one fetch of at most 50 KB
   var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
+  var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
+  var MIN_OVERLAP = 2;     // one arc in common means nothing: every root ends in some small number
   var MAX_RESULTS = 200;  // rows kept per section
   var SHOWN = 50;         // rows shown per section on the results page
   var LIVE_RESULTS = 8;
@@ -143,7 +145,7 @@
     if (!loading) loading = fetch(url("manifest.json")).then(function (r) { return r.json(); }).then(function (m) {
       if (m.ent) ENTERPRISES = m.ent;
       if (m.root) ROOT_DIR = m.root;
-      manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {},
+      manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {}, oids: m.oids || [],
                    n: frontDecode(m.n), o: frontDecode(m.o) };
     });
     return loading;
@@ -197,6 +199,29 @@
              href: ROOT + "/vendors/" + slugify(name) + "/" };
   }
   function isOid(q) { return /^\.?[\d.]+$/.test(q); }
+
+  // A numeric query pasted out of the middle of an OID. If it resolves to nothing on its own, complete it
+  // against the roots the build knows: "1.4.1.441" shares its leading arcs with the tail of 1.3.6.1.4.1, so
+  // it stands for 1.3.6.1.4.1.441, and a bare number stands for its own enterprise arc.
+  function completions(q) {
+    var qa = q.split("."), found = [], out = [];
+    (manifest.oids || []).forEach(function (root) {
+      var ra = root.split("."), k;
+      for (k = Math.min(ra.length, qa.length); k >= MIN_OVERLAP; k--) {
+        if (ra.slice(ra.length - k).join(".") === qa.slice(0, k).join(".")) {
+          found.push([k, root + (qa.length > k ? "." + qa.slice(k).join(".") : "")]);
+          return;   // the longest overlap with this root is the only one worth trying
+        }
+      }
+    });
+    found.sort(function (a, b) { return b[0] - a[0]; });   // the longest overlap is the likeliest reading
+    found.forEach(function (f) { if (f[1] !== q && out.indexOf(f[1]) < 0) out.push(f[1]); });
+    if (qa.length === 1) out.push(ENTERPRISES + "." + q);  // a bare number: an enterprise, most likely
+    return out;
+  }
+  function empty(res) {
+    return !res.best && !res.branch && !res.objects.length && !res.mibs.length && !res.vendors.length;
+  }
 
   // ---- OID queries ----
   // The arc after 1.3.6.1.4.1 is an IANA private enterprise number. `whole` means the query goes deeper than
@@ -322,7 +347,22 @@
   }
 
   function find(q) {
-    return loadManifest().then(function () { return isOid(q) ? findOid(q) : findName(q); });
+    return loadManifest().then(function () {
+      if (!isOid(q)) return findName(q);
+      return findOid(q).then(function (res) {
+        if (!empty(res)) return res;   // a query that resolves is never reinterpreted
+        var alts = completions(q).slice(0, COMPLETIONS);
+        function tryNext(i) {
+          if (i >= alts.length) return Promise.resolve(res);
+          return findOid(alts[i]).then(function (alt) {
+            if (empty(alt)) return tryNext(i + 1);
+            alt.completed = q;   // the page says which query this answers
+            return alt;
+          });
+        }
+        return tryNext(0);
+      });
+    });
   }
 
   // ---- rendering ----
@@ -393,7 +433,12 @@
       return unregistered(res);
     };
     var render = function (res) {
-      var top = lead(res), html = top ? "<section class=\"card\">" + top + "</section>" : "";
+      var top = lead(res), html = "";
+      if (res.completed) {
+        html += "<section class=\"card\"><p>Nothing is registered at " + code(res.completed) +
+          ". Read as " + code(res.query) + ", a fragment of a longer OID.</p></section>";
+      }
+      html += top ? "<section class=\"card\">" + top + "</section>" : "";
       html += section("Vendors", res.vendors, res.totals.vendors);
       html += section("MIBs", res.mibs, res.totals.mibs);
       // a string match is not always a descendant: 1.3.6.1.2.1.2.2.1.1 also begins 1.3.6.1.2.1.2.2.1.10

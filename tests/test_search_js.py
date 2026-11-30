@@ -165,3 +165,22 @@ def test_sections_split_vendors_mibs_and_objects(tmp_path):
     # a name query reaches the vendor page, which it never used to
     assert [v["name"] for v in name["vendors"]] == ["Broadcom"]
     assert name["mibs"] == [] and name["objects"] == []
+
+
+@needs_node
+def test_a_pasted_fragment_is_completed_against_a_known_root(tmp_path):
+    """People paste an OID out of a log, missing its head. "1.4.1.441" shares its leading arcs with the tail
+    of 1.3.6.1.4.1, so it stands for 1.3.6.1.4.1.441; a bare number stands for an enterprise arc."""
+    from mibsite.model import Module, Obj
+    from mibsite.search_index import write_search_index
+    objs = [Obj("broadcom", "1.3.6.1.4.1.4413", "node"), Obj("fastPath", "1.3.6.1.4.1.4413.1", "scalar"),
+            Obj("ifIndex", "1.3.6.1.2.1.2.2.1.1", "column")]
+    mods = [Module("REF-MIB", "edgeswitch", "edgeswitch/REF-MIB", "pysmi", objects=objs)]
+    write_search_index(tmp_path / "data" / "search", mods, {mods[0].id: "Broadcom"})
+    frag, bare, plain, miss = _engine(tmp_path, "1.4.1.441", "4413", "1.3.6.1.4.1.4413", "2.2.1.1")
+    assert frag["completed"] == "1.4.1.441" and frag["query"] == "1.3.6.1.4.1.441"
+    assert [m["name"] for m in frag["mibs"]] == ["REF-MIB"]
+    assert bare["completed"] == "4413" and bare["best"]["name"] == "broadcom"
+    assert "completed" not in plain and plain["best"]["name"] == "broadcom"  # a whole OID is left alone
+    # a fragment that overlaps no root by two arcs is not guessed at
+    assert "completed" not in miss and miss["best"] is None and not miss["objects"]

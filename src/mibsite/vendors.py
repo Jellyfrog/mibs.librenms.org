@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import time
 import urllib.request
+from collections import Counter
 from pathlib import Path
 
 from .discover import EXTERNAL_DIR, ROOT_DIR
@@ -215,8 +216,9 @@ def credit_rank(m: Module, vendor: str) -> int:
 
 def credit_key(m: Module, vendor: str, imported_by: dict[str, int] | None = None) -> tuple[int, int]:
     """The order in which MIBs are credited for something several of them declare. `credit_rank` first, then
-    the one more MIBs import: five MIBs declare sysDescr and `classify` calls JANITZA-MIB a standards MIB,
-    because the shortest OID it declares is a mib-2 one, so rank alone ties it with SNMPv2-MIB.
+    the one more MIBs import: 73,963 of the site's names are declared by several MIBs that rank the same,
+    among them sysDescr, which RFC1213-MIB and SNMPv2-MIB both define and both as standards MIBs. 147 MIBs
+    import SNMPv2-MIB and 5 import RFC1213-MIB, so the one people mean is credited.
 
     Both the search index and the /oid/ aliases order by this. They must: whoever a search credits for an
     OID is who /oid/<that OID>/ has to open, or the site contradicts itself.
@@ -224,11 +226,66 @@ def credit_key(m: Module, vendor: str, imported_by: dict[str, int] | None = None
     return (credit_rank(m, vendor), -(imported_by or {}).get(m.id, 0))
 
 
+# Which of a MIB's objects say where the MIB itself lives. A node or an identity only registers a name in
+# the tree, and a MIB may declare dozens of them for other people's subtrees, because SMI gives it no other
+# way to write down the path to its own. A notification is no better: IBM-TS3500-MIBv1 hangs its 124
+# traps off `{ enterprises 4484 }`, which belongs to Pacific Softworks, while its objects are IBM's. What is
+# left is the managed objects, which a MIB does not define anywhere but at home.
+_HOME_KINDS = frozenset({"scalar", "column", "table", "row"})
+
+
+def registration(oid: str) -> str | None:
+    """Who the registry says owns `oid`: an IANA private enterprise arc, or a standards subtree."""
+    if (n := enterprise_number(oid)) is not None:
+        return f"{ENTERPRISES_OID}.{n}"
+    for prefix, _ in _STANDARDS:
+        if (oid + ".").startswith(prefix):
+            return prefix.rstrip(".")
+    return None
+
+
+def _standards_arc(reg: str | None) -> bool:
+    return reg is not None and any(reg + "." == prefix for prefix, _ in _STANDARDS)
+
+
+def _same_authority(a: str | None, b: str | None) -> bool:
+    """Whether two registrations answer to the same body. Each enterprise is its own; the standards
+    subtrees are one, so a MIB registered in the IETF's experimental arc and defining its objects in a
+    standard one has not left IETF space."""
+    return a == b or (_standards_arc(a) and _standards_arc(b))
+
+
+def module_home(m: Module) -> str | None:
+    """The registration holding more than half of the MIB's managed objects, if one does -- the part of the
+    tree the MIB was written to fill in. It takes a majority and not merely the largest share: short of one,
+    a MIB is as likely to be a vendor's own copy of a standard MIB, whose objects are all the standard's."""
+    regs = [registration(o.oid) for o in m.objects if o.oid and o.kind in _HOME_KINDS]
+    counts = Counter(r for r in regs if r is not None)
+    if not counts:
+        return None
+    reg, n = counts.most_common(1)[0]
+    return reg if n * 2 > len(regs) else None
+
+
 def module_root_oid(m: Module) -> str | None:
-    for o in m.objects:
-        if o.kind == "identity" and o.oid:
-            return o.oid
-    oids = [o.oid for o in m.objects if o.oid]
+    """Where a MIB sits in the OID tree, which decides the vendor it is filed under.
+
+    A MODULE-IDENTITY is the MIB's own word on this, and for most MIBs it is the whole answer. It is not
+    always true, though: NETAPP-MIB registers its identity at 1.3.6.1.6.3.789, in the IETF's SNMPv2 arc,
+    and puts all 3,203 of its objects under 1.3.6.1.4.1.789, where NetApp's own enterprise arc is. So the
+    objects decide which registration -- which authority -- the MIB belongs to, and the identity is taken at
+    its word only within that authority.
+
+    Older MIBs often have no identity to ask. The shallowest OID they declare used to stand in for one, but
+    an SMIv1 MIB writes out the path to its subtree arc by arc, so that OID is usually a borrowed one on the
+    way down from `iso`: JANITZA-MIB declares `system` from RFC 1213 and 98 of its 108 objects under
+    1.3.6.1.4.1.34278, and was filed as an IETF standards MIB for it. Keeping to the MIB's own subtree
+    answers `janitza`."""
+    home = module_home(m)
+    identity = next((o.oid for o in m.objects if o.kind == "identity" and o.oid), None)
+    if identity and (home is None or _same_authority(registration(identity), home)):
+        return identity
+    oids = [o.oid for o in m.objects if o.oid and (home is None or (o.oid + ".").startswith(home + "."))]
     return min(oids, key=lambda x: (x.count("."), x)) if oids else None
 
 

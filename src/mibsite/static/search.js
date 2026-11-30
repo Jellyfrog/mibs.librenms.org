@@ -13,8 +13,9 @@
   var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
   var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
   var MIN_SUBSTRING = 3;   // below this a fragment matches too much to be worth the fetch
-  var TEXT_RESULTS = 40;   // description matches resolved per query: each needs a row of the object table
-  var TEXT_BLOCKS = 12;    // table blocks fetched to resolve them; they hold 4 KB each, not 50
+  var SUBSTR_WINDOW = 8;   // how much of a fragment a substring key holds; the manifest says for certain
+  var RESOLVED = 40;       // matches resolved per index per query: each needs a row of the object table
+  var TABLE_BLOCKS = 12;   // table blocks fetched to resolve them; they hold 4 KB each, not 50
   var MIN_OVERLAP = 2;     // one arc in common means nothing: every root ends in some small number
   var MAX_RESULTS = 200;  // rows kept per section
   var SHOWN = 50;         // rows shown per section on the results page
@@ -116,17 +117,6 @@
     });
     return out;
   }
-  // substring block -> rows [name, modIdx]. The key is a fragment of the name keeping its own
-  // capitalisation and the row stores what precedes it, so the name is the two joined and is never stored
-  // twice. There is no OID: a result does not need one to be shown or linked, and at 31 characters a row
-  // it is what put every object out of reach.
-  function parseAliases(text) {
-    var out = [];
-    blockRows(text).forEach(function (r) {
-      out.push.apply(out, expand(r[1], function (prefix, i) { return [prefix + r[0], i]; }));
-    });
-    return out;
-  }
   // OID block -> rows [oid, name, modIdx, canHoldInstance]; a name marked "-" is never read below
   function parseOids(text) {
     var out = [];
@@ -138,9 +128,10 @@
     });
     return out;
   }
-  // full-text block -> rows [word, [object ids]]. Ids are stored as the gaps between them, so the numbers
-  // stay small; they rise with how little an object is looked up, so the smallest are the best matches.
-  function parseWords(text) {
+  // posting block -> rows [key, [object ids]], for both indexes that answer in ids: a word of a
+  // description, a window of a name. Ids are stored as the gaps between them, so the numbers stay small;
+  // they rise with how little an object is looked up, so the smallest are the best matches.
+  function parsePostings(text) {
     return blockRows(text).map(function (r) {
       var ids = [], at = 0;
       r[1].split(",").forEach(function (gap) { at += +gap; ids.push(at); });
@@ -178,6 +169,7 @@
     if (!loading) loading = fetch(url("manifest.json")).then(function (r) { return r.json(); }).then(function (m) {
       if (m.ent) ENTERPRISES = m.ent;
       if (m.root) ROOT_DIR = m.root;
+      if (m.aw) SUBSTR_WINDOW = m.aw;
       manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {}, oids: m.oids || [],
                    t: m.t || [], n: frontDecode(m.n), o: frontDecode(m.o), a: frontDecode(m.a),
                    w: frontDecode(m.w), stop: {} };
@@ -197,7 +189,7 @@
     }));
   }
   function wordBlock(i) {
-    return parsed["w" + i] || (parsed["w" + i] = getText(url("w/" + i + ".txt")).then(parseWords));
+    return parsed["w" + i] || (parsed["w" + i] = getText(url("w/" + i + ".txt")).then(parsePostings));
   }
   function tableBlock(i) {
     return parsed["t" + i] || (parsed["t" + i] = getText(url("t/" + i + ".txt")).then(parseTable));
@@ -205,8 +197,9 @@
   function oidBlock(i) {
     return parsed["o" + i] || (parsed["o" + i] = getText(url("o/" + i + ".txt")).then(parseOids));
   }
-  function aliasBlock(i) {
-    return parsed["a" + i] || (parsed["a" + i] = getText(url("a/" + i + ".txt")).then(parseAliases));
+  // the substring index stores postings, exactly as the full text does, so it is read the same way
+  function fragmentBlock(i) {
+    return parsed["a" + i] || (parsed["a" + i] = getText(url("a/" + i + ".txt")).then(parsePostings));
   }
 
   // One result per distinct key; every later row with the same key only bumps `also`, which is how a MIB
@@ -372,20 +365,86 @@
     return dedupe(hits, function (v) { return v.href; }, function (v) { return v; });
   }
 
-  // Objects whose name merely contains the query, from the substring index. Fetched only when the prefix
-  // search came up thin, which is the sign that the query is a fragment: "octets" rather than "ifin".
-  function findSubstring(lq) {
-    var blocks = pickBlocks(manifest.a, lq);
-    // A fragment matching more of the index than the budget allows cannot be answered honestly. The blocks
-    // we could read are the alphabetically first by what precedes the fragment, not the objects anyone is
-    // after, so "sta" spanned 33 blocks and reading six of them cost 300 KB to show an arbitrary slice.
-    if (!blocks.length || blocks.length > MAX_BLOCKS) return Promise.resolve([]);
-    return Promise.all(blocks.slice(0, MAX_BLOCKS).map(aliasBlock)).then(function (loaded) {
-      var rows = [].concat.apply([], loaded);
-      return dedupe(rows.filter(function (r) { return r[0].toLowerCase().indexOf(lq) >= 0; }),
-                    function (r) { return r[0]; },
-                    function (r) { return object(r[1], r[0], null); });
+  // The ids a key reaches, out of one of the two posting indexes: every posting of every row the key
+  // begins. A word of a query is matched as a prefix so "temp" reaches "temperature", and a fragment
+  // shorter than the window likewise spans a run of keys -- two blocks for three characters, measured over
+  // the corpus, and eleven at worst; a fragment of exactly the window length is one key in one block.
+  function postingsFor(dir, block, key) {
+    var blocks = pickBlocks(dir, key);
+    if (!blocks.length) return Promise.resolve({});
+    return Promise.all(blocks.slice(0, MAX_BLOCKS).map(block)).then(function (loaded) {
+      var ids = {};
+      [].concat.apply([], loaded).forEach(function (row) {
+        if (row[0].indexOf(key) === 0) row[1].forEach(function (id) { ids[id] = true; });
+      });
+      return ids;
     });
+  }
+
+  // The ids in every one of these sets. The walk starts from the smallest, which is what makes a query
+  // with one rare word and one common one cost the rare one.
+  function intersect(sets) {
+    var sizes = sets.map(function (set) { return Object.keys(set).length; });
+    var base = sets[sizes.indexOf(Math.min.apply(null, sizes))];
+    return Object.keys(base).filter(function (id) {
+      return sets.every(function (set) { return set[id]; });
+    }).map(Number);
+  }
+
+  // The objects a set of ids names, read out of the object table: the ids that matter are the smallest, and
+  // the smallest sit together at its front, so this is a couple of fetches rather than one per result.
+  function fromTable(ids) {
+    ids = ids.slice().sort(function (a, b) { return a - b; }).slice(0, RESOLVED);
+    if (!ids.length) return Promise.resolve([]);
+    var want = {};
+    ids.forEach(function (id) {
+      var at = tableAt(id);
+      (want[at.block] = want[at.block] || []).push([id, at.row]);
+    });
+    var blocks = Object.keys(want).slice(0, TABLE_BLOCKS);
+    return Promise.all(blocks.map(function (b) { return tableBlock(+b); })).then(function (loaded) {
+      var out = [];
+      blocks.forEach(function (b, i) {
+        want[b].forEach(function (pair) {
+          var row = loaded[i][pair[1]];
+          if (row) { var o = object(row[2], row[0], row[1]); o.id = pair[0]; out.push(o); }
+        });
+      });
+      return out.sort(function (a, b) { return a.id - b.id; });
+    });
+  }
+
+  // Whether a fragment reaches more of the index than one query may read, so that what came back is the
+  // alphabetically first slice of its key-run rather than all of it. Only a fragment shorter than the
+  // window can: a longer one is cut into whole keys, and a whole key is one block.
+  function fragmentPartial(lq) {
+    return lq.length >= MIN_SUBSTRING &&
+      pickBlocks(manifest.a, lq.slice(0, SUBSTR_WINDOW)).length > MAX_BLOCKS;
+  }
+
+  // Objects whose name merely contains the query: "octets" rather than "ifin", or "trolLast" out of the
+  // middle of ctDiscoveryControlLastDeleteTime. A fragment longer than the window is cut into windows that
+  // must all match, the last one ending at the fragment's end so none of it goes unchecked. Position is not
+  // checked, so that is a filter and not a proof: the names it finds are read and tested for the fragment.
+  function findSubstring(lq) {
+    if (lq.length < MIN_SUBSTRING || !manifest.a.length) return Promise.resolve([]);
+    // A run wider than the budget cannot be answered from the part of it we could read: those are the
+    // alphabetically first continuations of the fragment, so "sta" would answer out of "stabilityIndex"
+    // and never reach "status". The prefix search has those names anyway, and `partial` says the list is
+    // short. Measured over the corpus this is the widest twentieth of three-character fragments and
+    // nothing longer.
+    if (fragmentPartial(lq)) return Promise.resolve([]);
+    var keys = [], p;
+    for (p = 0; p < lq.length; p += SUBSTR_WINDOW) {
+      var key = lq.slice(Math.min(p, Math.max(0, lq.length - SUBSTR_WINDOW)), p + SUBSTR_WINDOW);
+      if (keys.indexOf(key) < 0) keys.push(key);
+    }
+    return Promise.all(keys.map(function (k) { return postingsFor(manifest.a, fragmentBlock, k); }))
+      .then(function (sets) {
+        return fromTable(intersect(sets));
+      }).then(function (found) {
+        return found.filter(function (o) { return o.name.toLowerCase().indexOf(lq) >= 0; });
+      });
   }
 
   // What to show first, given a query matches some names at the start and others part way in. The MIB
@@ -424,42 +483,10 @@
       return t.length >= MIN_SUBSTRING && !manifest.stop[t];
     });
     if (!terms.length || !manifest.w.length) return Promise.resolve([]);
-    // narrowest word first: it decides the candidate set, and the rest only filter it
-    terms = terms.map(function (term) { return { term: term, blocks: pickBlocks(manifest.w, term) }; })
-      .sort(function (a, b) { return a.blocks.length - b.blocks.length; });
-    function postings(t) {
-      return Promise.all(t.blocks.slice(0, MAX_BLOCKS).map(wordBlock)).then(function (loaded) {
-        var ids = {};
-        [].concat.apply([], loaded).forEach(function (row) {
-          if (row[0].indexOf(t.term) === 0) row[1].forEach(function (id) { ids[id] = true; });
-        });
-        return ids;
+    return Promise.all(terms.map(function (t) { return postingsFor(manifest.w, wordBlock, t); }))
+      .then(function (sets) {
+        return fromTable(intersect(sets));   // every word of the query, not just one
       });
-    }
-    return Promise.all(terms.map(postings)).then(function (sets) {
-      var ids = Object.keys(sets[0]).map(Number).filter(function (id) {
-        return sets.every(function (s) { return s[id]; });   // every word of the query, not just one
-      });
-      ids.sort(function (a, b) { return a - b; });           // the lowest id is the most looked-up object
-      ids = ids.slice(0, TEXT_RESULTS);
-      if (!ids.length) return [];
-      var want = {};
-      ids.forEach(function (id) {
-        var at = tableAt(id);
-        (want[at.block] = want[at.block] || []).push([id, at.row]);
-      });
-      var blocks = Object.keys(want).slice(0, TEXT_BLOCKS);
-      return Promise.all(blocks.map(function (b) { return tableBlock(+b); })).then(function (loaded) {
-        var out = [];
-        blocks.forEach(function (b, i) {
-          want[b].forEach(function (pair) {
-            var row = loaded[i][pair[1]];
-            if (row) { var o = object(row[2], row[0], row[1]); o.id = pair[0]; out.push(o); }
-          });
-        });
-        return out.sort(function (a, b2) { return a.id - b2.id; });
-      });
-    });
   }
 
   // An identifier holds no spaces, so "power supply" is a name only once the gap is closed: the name and
@@ -477,7 +504,7 @@
     var blocks = [], partial = false;
     forms.forEach(function (f) {
       var b = pickBlocks(manifest.n, f);
-      partial = partial || b.length > MAX_BLOCKS;
+      partial = partial || b.length > MAX_BLOCKS || fragmentPartial(f);
       b.slice(0, MAX_BLOCKS).forEach(function (i) { if (blocks.indexOf(i) < 0) blocks.push(i); });
     });
     return Promise.all(blocks.map(nameBlock)).then(function (loaded) {
@@ -496,8 +523,8 @@
       return Promise.all([fragments, wanted && want.text ? findText(lq) : []])
         .then(function (both) {
           var inside = both[0], described = both[1];
-          // by name and MIB, not by OID: a substring row carries no OID and a description row does, so
-          // keying on one would let the same object through twice
+          // by name and MIB, not by OID: the same name reached by prefix and by fragment is one result,
+          // and a MIB that declares a name at two OIDs has one row in the name index and two ids here
           var key = function (o) { return o.name + "\t" + o.mib; };
           var seen = {};
           objects.forEach(function (o) { seen[key(o)] = true; });

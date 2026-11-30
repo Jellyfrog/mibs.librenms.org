@@ -4,7 +4,7 @@ Layout under data/search/:
   manifest.json  {"v":4, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
                   "n": front-coded first key of each name block,
                   "o": front-coded first OID of each OID block,
-                  "a": front-coded first fragment of each substring block,
+                  "a": front-coded first key of each substring block, "aw": the key's window,
                   "w": front-coded first word of each full-text block,
                   "stop": [words too common to index],
                   "t": [first object id of each object-table block],
@@ -12,7 +12,7 @@ Layout under data/search/:
                   "oids": [roots a pasted fragment is completed against]}
   roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
   n/<i>.txt      name block i:  <shared> <rest of name> TAB oid-or-empty TAB modIdx[,modIdx...]
-  a/<i>.txt      substring block i: <shared> <rest of fragment> TAB what precedes it TAB modIdx[,...]
+  a/<i>.txt      substring block i: <shared> <rest of key> TAB gaps between the ids whose name holds it
   w/<i>.txt      full-text block i: <shared> <rest of word> TAB gaps between the ids whose text uses it
   t/<i>.txt      object table block i, in id order, one line each:  name TAB oid TAB modIdx
   o/<i>.txt      OID block i:   <shared> <rest of OID>  TAB name        TAB modIdx[,modIdx...]
@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import json
 import re
+from array import array
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -61,17 +62,28 @@ BLOCK_BYTES = 50_000  # one block is one fetch, so this is the most a keystroke 
 TABLE_BYTES = 4_000
 
 # Prefix search finds ifInOctets from "ifin"; it cannot find it from "octets", which is what people type when
-# they remember the counter and not the MIB. So each name is also filed under the suffixes that start at a
-# camelCase boundary, and the prefix search finds those too.
+# they remember the counter and not the MIB. So a name is filed under every fragment of it as well.
 #
-# Every object is in there, which took getting the row small enough. A key keeps the name's own capitalisation
-# and the row stores only what comes before it, so the name is the prefix plus the key and is never written
-# twice; and a row carries no OID, which averages 31 characters against the name's 23 and is not needed to
-# show a result or link to it. Keys stop at the last two words, so cpqDaPhyDrvStatus is filed under
-# "drvstatus" and "status" but not "phydrvstatus", which nobody types. Those three together are what bring
-# all 935,577 object rows from 273 MB to 41 MB, inside what the site's 950 MB budget has spare.
-ALIAS_WORDS = 2  # how many trailing words of a name become keys
-MIN_ALIAS = 4    # shorter fragments match too much to be worth the room
+# Every fragment, not every fragment that starts a word. This index used to hold the suffixes beginning at
+# the last two camelCase boundaries -- cpqDaPhyDrvStatus under "drvstatus" and "status" -- on the reasoning
+# that a mid-word fragment is a query nobody types. People do type them: they paste what is on the screen in
+# front of them, and "qDaP" or "trolLast" found nothing.
+#
+# What makes all 20.9 million positions affordable is that a row stopped carrying the answer. A boundary row
+# held the fragment and the name before it, so a hit needed no second lookup; that is 54 MB for 1.7 million
+# keys and would be 619 MB for 19 million. Here a key is a fixed-length window of the fragment and the row
+# is the ids of the objects whose name has it, gap-encoded -- the same shape the full text stores a word in,
+# resolved through the same object table. 2.6 million keys in 88 MB, and the block directory every visitor
+# downloads shrinks from 23 KB to 15 KB, because short windows front-code better than long suffixes.
+#
+# The window is what a query is answered from. Anything shorter matches a run of keys: measured over the
+# corpus a three-character fragment spans two blocks and at worst eleven, four characters one and at worst
+# eight, and five or more almost always one. Anything longer is cut into windows that must all match, which
+# is a filter and not a proof, so a resolved name is checked for the whole fragment before it is shown.
+SUBSTR_WINDOW = 8   # how much of a fragment a key holds
+MIN_SUBSTR = 3      # shorter than this a fragment matches too much to be worth the fetch; the browser
+                    # will not ask for less either (search.js MIN_SUBSTRING), and the two must agree
+SUBSTR_POSTINGS = 8_000  # as for the full text: the ids kept are the most looked-up objects
 
 
 def shared_prefix(a: str, b: str) -> int:
@@ -146,42 +158,41 @@ def bare_name(marked: str) -> str:
     return marked[1:] if marked.startswith(NO_INSTANCE) else marked
 
 
-_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
+def substring_keys(name: str, window: int = SUBSTR_WINDOW, minimum: int = MIN_SUBSTR) -> set[str]:
+    """The key of every fragment of `name`: at each position, the next `window` characters, lowercased.
 
-
-def boundary_suffixes(name: str, words: int = ALIAS_WORDS) -> list[tuple[str, str]]:
-    """(suffix, what precedes it) for the last `words` word boundaries of a camelCase identifier, longest
-    first, never the whole name: ifInOctets -> [("InOctets", "if"), ("Octets", "ifIn")]. These are the
-    fragments someone types from memory.
-
-    The suffix keeps its own capitalisation, so the name is the prefix plus the suffix and the index need
-    not store it again; searching is case-insensitive either way. A fragment starting inside a word,
-    "ctet", is deliberately not indexed: it would multiply the index for queries nobody types.
-
-    `words` counts from the end; 0 means every boundary.
+    A set, because a name can hold the same window twice and one object is one posting either way. The last
+    key is the final `minimum` characters, so every fragment a query may hold begins some key.
     """
-    starts = [m.start() for m in _SEGMENT.finditer(name)][1:]
-    if words > 0:
-        starts = starts[-words:]   # not starts[-0:], which is every one of them
-    return [(name[i:], name[:i]) for i in starts if len(name) - i >= MIN_ALIAS]
+    low = name.lower()
+    return {low[p:p + window] for p in range(max(0, len(low) - minimum + 1))}
 
 
-def alias_entries(mods: list[Module]) -> list[tuple[str, str, str, int]]:
-    """Index entries for the substring index: every object of every MIB, under each of its trailing words.
+def substring_postings(objects: list[tuple[int, Obj]], window: int = SUBSTR_WINDOW,
+                       minimum: int = MIN_SUBSTR,
+                       cap: int = SUBSTR_POSTINGS) -> list[tuple[str, str, str]]:
+    """A row per key: the ids of the objects whose name has that fragment, as the gaps between them.
 
-    A row carries what a result needs — the name, as the key plus this prefix, and the MIB — so a fragment
-    hit costs the one fetch a prefix hit costs rather than a second lookup to resolve it.
+    Ids arrive in order, so a key that has reached `cap` can stop collecting: what it keeps are the most
+    looked-up objects holding the fragment, which is what a query shows. An array holds the ids because
+    20.9 million of them in Python lists is most of a machine.
     """
-    out: list[tuple[str, str, str, int]] = []
-    for idx, m in enumerate(mods):
-        if not m.shows_objects:
-            continue
-        for o in m.objects:
-            if not o.oid:
-                continue
-            for suffix, prefix in boundary_suffixes(o.name):
-                out.append((f"{suffix.lower()}\t{prefix}", suffix, prefix, idx))
-    return out
+    by_key: dict[str, array] = defaultdict(lambda: array("i"))
+    for i, (_, o) in enumerate(objects):
+        for key in substring_keys(o.name, window, minimum):
+            ids = by_key[key]
+            if len(ids) < cap:
+                ids.append(i)
+    return [(key, key, gap_encode(by_key[key])) for key in sorted(by_key)]
+
+
+def gap_encode(ids: Iterable[int]) -> str:
+    """Ascending ids as the gaps between them, so the numbers written down stay small."""
+    out, prev = [], 0
+    for i in ids:
+        out.append(str(i - prev))
+        prev = i
+    return ",".join(out)
 
 
 # Full-text search over what an object's DESCRIPTION says, which no other index covers. Someone looking for
@@ -216,23 +227,27 @@ def text_words(description: str | None) -> set[str]:
     return set(TEXT_WORD.findall((description or "").lower()))
 
 
-def text_objects(mods: list[Module], order) -> list[tuple[int, Obj]]:
-    """(module index, object) for every object with a description, numbered by importance: id = position."""
+def indexed_objects(mods: list[Module], order) -> list[tuple[int, Obj]]:
+    """(module index, object) for every object a result can link to, numbered by importance: id = position.
+
+    One numbering for both indexes that answer in ids. The full text used to number only the objects with a
+    description, which is 833,005 of the 991,758; a fragment of a name has to reach the rest.
+    """
     idx_of = {m.id: i for i, m in enumerate(mods)}
     out = []
     for m in sorted(mods, key=order):
         if not m.shows_objects:
             continue  # its page lists no objects, so a result could not link to one
         for o in m.objects:
-            if o.oid and o.description:
+            if o.oid:
                 out.append((idx_of[m.id], o))
     return out
 
 
-def text_table(objects: list[tuple[int, Obj]]) -> Iterator[tuple[str, str, str]]:
-    """The object table, in id order. An id is a position, so no row stores one: the directory gives each
-    block's first id and the rest follow. A generator, because 833,005 of these rows is 143 MB held only to
-    be written out in order."""
+def object_table(objects: list[tuple[int, Obj]]) -> Iterator[tuple[str, str, str]]:
+    """The object table, in id order: what a posting means. An id is a position, so no row stores one: the
+    directory gives each block's first id and the rest follow. A generator, because 991,758 of these rows is
+    170 MB held only to be written out in order."""
     return (("", f"{o.name}\t{o.oid}", str(idx)) for idx, o in objects)
 
 
@@ -243,20 +258,17 @@ def text_postings(objects: list[tuple[int, Obj]], stop_share: float = STOP_SHARE
     gaps between ids so the numbers stay small. Words common enough to filter nothing are left out and
     returned; the rest keep their first `cap` ids, which are the most looked-up objects that use them."""
     by_word: dict[str, list[int]] = defaultdict(list)
+    described = 0
     for i, (_, o) in enumerate(objects):
-        for w in text_words(o.description):
+        words = text_words(o.description)
+        described += bool(words)
+        for w in words:
             by_word[w].append(i)
-    limit = max(len(objects) * stop_share, stop_min)
+    # a share of the objects that have words, not of every object: the ids now number the 991,758 objects a
+    # fragment can reach, and measuring "the" against those would make every word look 16% rarer
+    limit = max(described * stop_share, stop_min)
     stop = sorted(w for w, ids in by_word.items() if len(ids) > limit)
-    rows = []
-    for w in sorted(by_word):
-        if len(by_word[w]) > limit:
-            continue
-        gaps, prev = [], 0
-        for i in by_word[w][:cap]:
-            gaps.append(str(i - prev))
-            prev = i
-        rows.append((w, w, ",".join(gaps)))
+    rows = [(w, w, gap_encode(by_word[w][:cap])) for w in sorted(by_word) if len(by_word[w]) <= limit]
     return rows, stop
 
 
@@ -376,14 +388,15 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     d_idx = {d: i for i, d in enumerate(dirs)}
     v_idx = {v: i for i, v in enumerate(vendor_names)}
     n_first = _write(out_dir / "n", pack_blocks(_rows(name_entries, rank), max_bytes))
-    aliases = alias_entries(mods)
-    a_first = _write(out_dir / "a", pack_blocks(_rows(aliases, rank), max_bytes))
     o_first = _write(out_dir / "o", pack_blocks(_rows(oid_entries, rank), max_bytes))
-    # full text: the words of every description, and the table the matching ids resolve through
-    texts = text_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
-    postings, stop = text_postings(texts)
+    # The two indexes that answer in ids: fragments of a name, words of a description. Both are resolved
+    # through the one object table, so both number the objects the same way.
+    objects = indexed_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
+    fragments = substring_postings(objects)
+    a_first = _write(out_dir / "a", pack_blocks(fragments, max_bytes))
+    postings, stop = text_postings(objects)
     w_first = _write(out_dir / "w", pack_blocks(postings, max_bytes))
-    t_first = _write_rows(out_dir / "t", text_table(texts), TABLE_BYTES)
+    t_first = _write_rows(out_dir / "t", object_table(objects), TABLE_BYTES)
     manifest = {
         "v": 4,
         "dirs": dirs,
@@ -394,15 +407,16 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "stop": stop,  # words left out of the full text: a query ignores them rather than finding nothing
         "t": [int(i) for i in t_first],
         "a": front_code(a_first),
+        "aw": SUBSTR_WINDOW,  # a query longer than this is cut into windows, so the browser must know it
         "o": front_code(o_first),
         "e": enterprise_vendors(mods, vendors),
         "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
-    print(f"  {len(aliases):,} substring keys in {len(a_first):,} blocks")
-    print(f"  {len(w_first):,} full-text blocks over {len(texts):,} described objects, "
-          f"{len(t_first):,} table blocks, {len(stop)} words too common to index")
+    print(f"  {len(fragments):,} substring keys in {len(a_first):,} blocks over {len(objects):,} objects")
+    print(f"  {len(w_first):,} full-text blocks, {len(t_first):,} table blocks, "
+          f"{len(stop)} words too common to index")
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

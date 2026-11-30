@@ -249,3 +249,35 @@ def test_a_typed_space_still_finds_the_identifier(tmp_path):
     assert [o["name"] for o in spaced["objects"]] == ["powerSupplyName"]   # the gap is closed for names
     assert [o["name"] for o in spaced["text"]] == ["fanState"]            # and kept apart for the prose
     assert [o["name"] for o in joined["objects"]] == ["powerSupplyName"]  # unchanged with no space typed
+
+
+@needs_node
+def test_a_fragment_from_the_middle_of_a_name_is_found(tmp_path):
+    """The substring index held only the suffixes starting at a name's last two word boundaries, so
+    ctDiscoveryControlLastDeleteTime answered to "DeleteTime" and not to "trolLast", "ControlLast" or
+    "LastDeleteTime". People paste what is in front of them; every fragment is indexed now."""
+    from mibsite.model import Module, Obj
+    from mibsite.search_index import write_search_index
+    objs = [Obj("ctDiscoveryControlLastDeleteTime", "1.3.6.1.4.1.52.4.3.2.20.2.1.9", "column"),
+            Obj("cpqDaPhyDrvStatus", "1.3.6.1.4.1.232.3.2.5.1.1.6", "column"),
+            Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column"),
+            # contrived, to make a query whose every window the name holds but the whole of which it does not
+            Obj("abcdefghAbcdefgh", "1.3.6.1.4.1.52.1", "scalar")]
+    mods = [Module("CTRMONXT-MIB", "enterasys", "enterasys/CTRMONXT-MIB", "pysmi", objects=objs)]
+    write_search_index(tmp_path / "data" / "search", mods, {mods[0].id: "Enterasys Networks"})
+    mid, boundary, long, whole, qdap, octets, absent, unchecked = _engine(
+        tmp_path, "trolLast", "DeleteTime", "ControlLastDelete", "ctDiscoveryControlLastDeleteTime",
+        "qDaP", "octets", "trolXast", "defghabcdefghabc")
+    target = "ctDiscoveryControlLastDeleteTime"
+    for res in (mid, boundary, long, whole):
+        assert [o["name"] for o in res["objects"]] == [target], res["query"]
+    # the result carries the OID, which the old self-contained row had no room for
+    assert mid["objects"][0]["oid"] == "1.3.6.1.4.1.52.4.3.2.20.2.1.9"
+    assert mid["inside"] == 1 and whole["inside"] == 0   # the whole name is a prefix hit, not a fragment
+    assert [o["name"] for o in qdap["objects"]] == ["cpqDaPhyDrvStatus"]
+    assert [o["name"] for o in octets["objects"]] == ["ifInOctets"]
+    assert absent["objects"] == []                       # a fragment no name holds
+    # A fragment longer than the window is cut into windows that must all match, which says nothing about
+    # where in the name they match. "defghabcdefghabc" is two windows of "defghabc", which abcdefghAbcdefgh
+    # holds -- once. So the resolved name is checked for the whole fragment, and this one is dropped.
+    assert unchecked["objects"] == []

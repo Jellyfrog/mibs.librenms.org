@@ -1,6 +1,6 @@
 import json
 from mibsite.model import Module, Obj
-from mibsite.search_index import (alias_entries, bare_name, boundary_suffixes, block_line, encode_block, encode_roots, enterprise_vendors,
+from mibsite.search_index import (alias_entries, bare_name, boundary_suffixes, text_objects, text_postings, block_line, encode_block, encode_roots, enterprise_vendors,
                                   module_roots, oid_name, pack_blocks, write_search_index)
 from mibsite.vendors import credit_rank
 
@@ -143,3 +143,45 @@ def test_credit_ties_go_to_the_mib_everything_imports(tmp_path):
     row = next(line for line in (tmp_path / "a" / "0.txt").read_text().splitlines() if "sys" in line)
     first = int(row.rsplit("\t", 1)[1].split(",")[0])
     assert mods[first] == "SNMPv2-MIB", row
+
+
+def test_only_the_words_that_filter_nothing_are_left_out():
+    """A cap on postings per word lost the words the index exists for -- 79% of "temperature", 90% of
+    "power", 92% of "alarm" -- to save 3 MB compressed. Words common enough to filter nothing go instead,
+    and the browser is told which, so a query containing one ignores it rather than finding nothing."""
+    objs = [Obj(f"o{i}", f"1.3.6.1.4.1.9.{i}", "scalar",
+                description="The octets counted." if i < 8 else "The thing.")
+            for i in range(20)]
+    objs.append(Obj("hot", "1.3.6.1.4.1.9.99", "scalar", description="The temperature."))
+    mods = [Module("M", "_root", "M", "pysmi", objects=objs)]
+    texts = text_objects(mods, lambda m: 0)
+    rows, stop = text_postings(texts, stop_share=0.5, stop_min=0)
+    posts = {r[0]: r[2].split(",") for r in rows}
+    assert "the" in stop and "the" not in posts        # in all 21 descriptions: filters nothing
+    assert len(posts["temperature"]) == 1              # the rare word is the whole point
+    assert len(posts["octets"]) == 8                   # and a common-ish word keeps every posting
+    assert text_postings(texts)[1] == []               # the floor: 21 objects is no sample
+
+
+def test_a_name_declared_twice_in_one_mib_counts_once(tmp_path):
+    """A MIB may assign the same name to two OIDs (Obj.defined_twice). Each produced an identical substring
+    entry, so the row listed that module twice and the browser said "also in 1 other MIB" about itself."""
+    objs = [Obj("ifInOctets", "1.3.6.1.4.1.9.1", "scalar"), Obj("ifInOctets", "1.3.6.1.4.1.9.2", "scalar")]
+    write_search_index(tmp_path, [Module("D-MIB", "d", "d/D-MIB", "pysmi", objects=objs)], {})
+    for line in (tmp_path / "a" / "0.txt").read_text().splitlines():
+        assert line.rsplit("\t", 1)[1] == "0", line
+
+
+def test_ids_follow_the_order_the_caller_gives(tmp_path):
+    """Full-text ranking, fetch locality and the id of every object all come from this order, so it is
+    worth pinning: the build passes objects.importance, and nothing else may decide it."""
+    hub = Module("HUB-MIB", "_root", "HUB-MIB", "pysmi",
+                 objects=[Obj("hubThing", "1.3.6.1.2.1.99.1", "scalar", description="A counter.")])
+    far = Module("A-FAR-MIB", "far", "far/A-FAR-MIB", "pysmi",
+                 objects=[Obj("farThing", "1.3.6.1.4.1.9.1", "scalar", description="A counter.")])
+    # alphabetically A-FAR-MIB leads; by importance the MIB everything imports does
+    rank = {hub.id: 0, far.id: 1}.get
+    write_search_index(tmp_path, [hub, far], {}, order=lambda m: rank(m.id))
+    assert (tmp_path / "t" / "0.txt").read_text().splitlines()[0].startswith("hubThing")
+    write_search_index(tmp_path, [hub, far], {})          # the alphabetical fallback
+    assert (tmp_path / "t" / "0.txt").read_text().splitlines()[0].startswith("farThing")

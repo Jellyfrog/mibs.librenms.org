@@ -6,6 +6,7 @@ Layout under data/search/:
                   "o": front-coded first OID of each OID block,
                   "a": front-coded first fragment of each substring block,
                   "w": front-coded first word of each full-text block,
+                  "stop": [words too common to index],
                   "t": [first object id of each object-table block],
                   "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir,
                   "oids": [roots a pasted fragment is completed against]}
@@ -50,7 +51,7 @@ from pathlib import Path
 
 from .model import ROOT_DIR, Module, Obj
 from .symbols import oid_key
-from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_rank, enterprise_number, module_root_oid
+from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_key, enterprise_number, module_root_oid
 
 
 BLOCK_BYTES = 50_000  # one block is one fetch, so this is the most a keystroke costs
@@ -151,10 +152,14 @@ def boundary_suffixes(name: str, words: int = ALIAS_WORDS) -> list[tuple[str, st
 
     The suffix keeps its own capitalisation, so the name is the prefix plus the suffix and the index need
     not store it again; searching is case-insensitive either way. A fragment starting inside a word,
-    "ctet", is deliberately not indexed: it would multiply the index for queries nobody type.
+    "ctet", is deliberately not indexed: it would multiply the index for queries nobody types.
+
+    `words` counts from the end; 0 means every boundary.
     """
     starts = [m.start() for m in _SEGMENT.finditer(name)][1:]
-    return [(name[i:], name[:i]) for i in starts[-words:] if len(name) - i >= MIN_ALIAS]
+    if words > 0:
+        starts = starts[-words:]   # not starts[-0:], which is every one of them
+    return [(name[i:], name[:i]) for i in starts if len(name) - i >= MIN_ALIAS]
 
 
 def alias_entries(mods: list[Module]) -> list[tuple[str, str, str, int]]:
@@ -185,7 +190,13 @@ def alias_entries(mods: list[Module]) -> list[tuple[str, str, str, int]]:
 # they sit together at the front of the object table, so reading them is one fetch rather than fifty; and
 # capping a word's postings keeps its best objects rather than an arbitrary slice.
 TEXT_WORD = re.compile(r"[a-z][a-z0-9]{2,}")
-MAX_POSTINGS = 2_000  # per word: beyond this the tail is noise, and the cap keeps the best of it
+# Words in more than this share of descriptions are dropped from the index. They are the ones that filter
+# nothing -- "the" is in 58% of descriptions, "this" 27% -- and they carry 14% of all postings between six
+# of them. The browser is told which words went, so a query containing one ignores it rather than finding
+# nothing. Everything else keeps every posting: a cap on postings per word silently lost the words this
+# index exists for, dropping 79% of "temperature", 90% of "power" and 92% of "alarm", for 3 MB compressed.
+STOP_SHARE = 0.10
+STOP_MIN = 1_000  # and a floor, so a share means something: in a 300-object build every word is "common"
 
 
 def text_words(description: str | None) -> set[str]:
@@ -211,22 +222,27 @@ def text_table(objects: list[tuple[int, Obj]]) -> list[tuple[str, str, str]]:
     return [("", f"{o.name}\t{o.oid}", str(idx)) for idx, o in objects]
 
 
-def text_postings(objects: list[tuple[int, Obj]], cap: int = MAX_POSTINGS) -> list[tuple[str, str, str]]:
-    """word -> the ids of the objects whose description uses it, as gaps between ids so the numbers stay
-    small. Ids rise with how little an object is looked up, so truncating at `cap` drops the least useful."""
+def text_postings(objects: list[tuple[int, Obj]], stop_share: float = STOP_SHARE,
+                  stop_min: int = STOP_MIN) -> tuple[list[tuple[str, str, str]], list[str]]:
+    """(rows, the words left out). A row is word -> the ids of the objects whose description uses it, as the
+    gaps between ids so the numbers stay small. Every posting is kept except for the words common enough to
+    filter nothing, which are returned so the browser can ignore them in a query."""
     by_word: dict[str, list[int]] = defaultdict(list)
     for i, (_, o) in enumerate(objects):
         for w in text_words(o.description):
-            if len(by_word[w]) < cap:
-                by_word[w].append(i)
+            by_word[w].append(i)
+    limit = max(len(objects) * stop_share, stop_min)
+    stop = sorted(w for w, ids in by_word.items() if len(ids) > limit)
     rows = []
     for w in sorted(by_word):
+        if len(by_word[w]) > limit:
+            continue
         gaps, prev = [], 0
         for i in by_word[w]:
             gaps.append(str(i - prev))
             prev = i
         rows.append((w, w, ",".join(gaps)))
-    return rows
+    return rows, stop
 
 
 def module_roots(mods: list[Module]) -> list[tuple[str, int]]:
@@ -269,9 +285,10 @@ def _rows(entries: list[tuple[str, str, str, int]], rank: list[tuple[int, int]])
     naming them all.
     """
     entries.sort(key=lambda e: (e[0], rank[e[3]], e[3]))
-    merged: dict[tuple[str, str, str], list[int]] = {}
+    # a MIB that declares a name twice is still one MIB, so the index list is a dict used as an ordered set
+    merged: dict[tuple[str, str, str], dict[int, None]] = {}
     for sort_key, key, payload, idx in entries:
-        merged.setdefault((sort_key, key, payload), []).append(idx)
+        merged.setdefault((sort_key, key, payload), {})[idx] = None
     # entries were sorted first, so the rows come out sorted and each names its MIBs best first
     return [(sk, key, f"{payload}\t{','.join(map(str, idxs))}")
             for (sk, key, payload), idxs in merged.items()]
@@ -326,7 +343,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     # sysDescr and `classify` calls JANITZA-MIB a standards MIB, because the shortest OID it declares is a
     # mib-2 one, so credit alone ties it with SNMPv2-MIB and the alphabet hands the tie to Janitza.
     weight = imported_by or {}
-    rank = [(credit_rank(m, vendors.get(m.id, "")), -weight.get(m.id, 0)) for m in mods]
+    rank = [credit_key(m, vendors.get(m.id, ""), weight) for m in mods]
     name_entries: list[tuple[str, str, str, int]] = []
     oid_entries: list[tuple[str, str, str, int]] = []
     for idx, m in enumerate(mods):
@@ -349,7 +366,8 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     o_first = _write(out_dir / "o", pack_blocks(_rows(oid_entries, rank), max_bytes))
     # full text: the words of every description, and the table the matching ids resolve through
     texts = text_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
-    w_first = _write(out_dir / "w", pack_blocks(text_postings(texts), max_bytes))
+    postings, stop = text_postings(texts)
+    w_first = _write(out_dir / "w", pack_blocks(postings, max_bytes))
     t_first = _write_rows(out_dir / "t", text_table(texts), max_bytes)
     manifest = {
         "v": 4,
@@ -358,6 +376,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "modules": [[m.name, d_idx[m.dir], v_idx[vendors.get(m.id, "")]] for m in mods],
         "n": front_code(n_first),
         "w": front_code(w_first),
+        "stop": stop,  # words left out of the full text: a query ignores them rather than finding nothing
         "t": [int(i) for i in t_first],
         "a": front_code(a_first),
         "o": front_code(o_first),
@@ -368,7 +387,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     }
     print(f"  {len(aliases):,} substring keys in {len(a_first):,} blocks")
     print(f"  {len(w_first):,} full-text blocks over {len(texts):,} described objects, "
-          f"{len(t_first):,} table blocks")
+          f"{len(t_first):,} table blocks, {len(stop)} words too common to index")
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

@@ -180,7 +180,8 @@
       if (m.root) ROOT_DIR = m.root;
       manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {}, oids: m.oids || [],
                    t: m.t || [], n: frontDecode(m.n), o: frontDecode(m.o), a: frontDecode(m.a),
-                   w: frontDecode(m.w) };
+                   w: frontDecode(m.w), stop: {} };
+      (m.stop || []).forEach(function (w) { manifest.stop[w] = true; });
     });
     return loading;
   }
@@ -414,18 +415,24 @@
   // prefix so "temp" reaches "temperature"; the ids that satisfy all of them are the answer, smallest first,
   // and resolving them is a couple of fetches because the smallest ids sit together at the front.
   function findText(lq) {
-    var terms = lq.split(/[^a-z0-9]+/).filter(function (t) { return t.length >= MIN_SUBSTRING; });
+    var terms = lq.split(/[^a-z0-9]+/).filter(function (t) {
+      // a word the index left out as too common filters nothing, so it is not a reason to find nothing
+      return t.length >= MIN_SUBSTRING && !manifest.stop[t];
+    });
     if (!terms.length || !manifest.w.length) return Promise.resolve([]);
-    return Promise.all(terms.map(function (term) {
-      var blocks = pickBlocks(manifest.w, term).slice(0, MAX_BLOCKS);
-      return Promise.all(blocks.map(wordBlock)).then(function (loaded) {
+    // narrowest word first: it decides the candidate set, and the rest only filter it
+    terms = terms.map(function (term) { return { term: term, blocks: pickBlocks(manifest.w, term) }; })
+      .sort(function (a, b) { return a.blocks.length - b.blocks.length; });
+    function postings(t) {
+      return Promise.all(t.blocks.slice(0, MAX_BLOCKS).map(wordBlock)).then(function (loaded) {
         var ids = {};
         [].concat.apply([], loaded).forEach(function (row) {
-          if (row[0].indexOf(term) === 0) row[1].forEach(function (id) { ids[id] = true; });
+          if (row[0].indexOf(t.term) === 0) row[1].forEach(function (id) { ids[id] = true; });
         });
         return ids;
       });
-    })).then(function (sets) {
+    }
+    return Promise.all(terms.map(postings)).then(function (sets) {
       var ids = Object.keys(sets[0]).map(Number).filter(function (id) {
         return sets.every(function (s) { return s[id]; });   // every word of the query, not just one
       });
@@ -458,7 +465,7 @@
     return squashed && squashed !== lq ? [lq, squashed] : [lq];
   }
 
-  function findName(q) {
+  function findName(q, want) {
     var lq = q.toLowerCase().replace(/^.*::/, ""), forms = nameForms(lq);
     var blocks = [], partial = false;
     forms.forEach(function (f) {
@@ -479,7 +486,7 @@
       var fragments = wanted ? Promise.all(forms.map(findSubstring)).then(function (sets) {
         return [].concat.apply([], sets);
       }) : Promise.resolve([]);
-      return Promise.all([fragments, wanted ? findText(lq) : []])
+      return Promise.all([fragments, wanted && want.text ? findText(lq) : []])
         .then(function (both) {
           var inside = both[0], described = both[1];
           // by name and MIB, not by OID: a substring row carries no OID and a description row does, so
@@ -487,9 +494,12 @@
           var key = function (o) { return o.name + "\t" + o.mib; };
           var seen = {};
           objects.forEach(function (o) { seen[key(o)] = true; });
-          var extra = inside.filter(function (o) { return !seen[key(o)]; });
+          var extra = inside.filter(function (o) {   // and an object both query forms reach is one result
+            if (seen[key(o)]) return false;
+            seen[key(o)] = true;
+            return true;
+          });
           var all = objects.concat(extra).sort(ranked(forms));
-          all.forEach(function (o) { seen[key(o)] = true; });
           // a description match whose name already matched is not a second result
           var text = described.filter(function (o) { return !seen[key(o)]; });
           return { oid: false, query: q, best: null, branch: null, enterprise: null, allUnder: true,
@@ -504,9 +514,12 @@
     });
   }
 
-  function find(q) {
+  // `text` is what the caller does with the description index: the results page shows it as a section of
+  // its own, the live dropdown has nowhere to put it, and reading it costs blocks either way.
+  function find(q, opts) {
+    var want = { text: !opts || opts.text !== false };
     return loadManifest().then(function () {
-      if (!isOid(q)) return findName(q);
+      if (!isOid(q)) return findName(q, want);
       return findOid(q).then(function (res) {
         if (!empty(res)) return res;   // a query that resolves is never reinterpreted
         var alts = completions(q).slice(0, COMPLETIONS);
@@ -650,7 +663,8 @@
     function run() {
       var q = box.value.trim(), my = ++seq;
       if (q.length < 2) { close(); return; }
-      find(q).then(function (res) { if (my === seq && box.value.trim() === q) show(q, res); });
+      // the dropdown shows names; asking for descriptions would fetch blocks it cannot display
+      find(q, { text: false }).then(function (res) { if (my === seq && box.value.trim() === q) show(q, res); });
     }
     box.addEventListener("input", function () { clearTimeout(timer); timer = setTimeout(run, 120); });
     box.addEventListener("focus", function () { loadManifest(); if (box.value.trim().length >= 2 && list.innerHTML) { list.hidden = false; box.setAttribute("aria-expanded", "true"); } });

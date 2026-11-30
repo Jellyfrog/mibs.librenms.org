@@ -4,7 +4,8 @@ Layout under data/search/:
   manifest.json  {"v":4, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
                   "n": front-coded first key of each name block,
                   "o": front-coded first OID of each OID block,
-                  "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir}
+                  "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir,
+                  "oids": [roots a pasted fragment is completed against]}
   roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
   n/<i>.txt      name block i:  <shared> <rest of name> TAB oid-or-empty TAB modIdx[,modIdx...]
   o/<i>.txt      OID block i:   <shared> <rest of OID>  TAB name        TAB modIdx[,modIdx...]
@@ -42,7 +43,7 @@ from pathlib import Path
 
 from .model import ROOT_DIR, Module
 from .symbols import oid_key
-from .vendors import ENTERPRISES_OID, credit_rank, enterprise_number, module_root_oid
+from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_rank, enterprise_number, module_root_oid
 
 
 BLOCK_BYTES = 50_000  # one block is one fetch, so this is the most a keystroke costs
@@ -210,7 +211,8 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "n": front_code(n_first),
         "o": front_code(o_first),
         "e": enterprise_vendors(mods, vendors),
-        "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it; see static/search.js
+        "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it
+        "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))

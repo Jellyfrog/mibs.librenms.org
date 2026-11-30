@@ -10,6 +10,11 @@ from .model import Module
 
 IANA_URL = "https://www.iana.org/assignments/enterprise-numbers.txt"
 ENTERPRISES_OID = "1.3.6.1.4.1"  # IANA private enterprises: the arc below it is a registered vendor number
+# Roots worth completing a pasted fragment against, longest first. People paste an OID from the middle of a
+# log or a config, and "1.4.1.441" shares its first arcs with the tail of 1.3.6.1.4.1, so it stands for
+# 1.3.6.1.4.1.441 and should find what lies under it.
+KNOWN_ROOTS = ("1.2.840.10006", "1.3.6.1.2.1", "1.3.6.1.4.1", "1.3.6.1.1", "1.3.6.1.3", "1.3.6.1.5",
+               "1.3.6.1.6", "1.0.8802", "1.3.111", "1.3.6.1")
 _STANDARDS = [
     ("1.3.6.1.2.", "Standards (IETF)"), ("1.3.6.1.1.", "Standards (IETF)"),
     ("1.3.6.1.3.", "Standards (IETF experimental)"), ("1.3.6.1.5.", "Standards (IETF)"),

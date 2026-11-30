@@ -7,7 +7,8 @@ Layout under data/search/:
                                                   "p": [offset, length, ...] of each page in the file},
                   "aw": the substring key's window, "idw": the table key's padding,
                   "stop": [words too common to index],
-                  "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir,
+                  "e": {enterprise number: index into "vendors"}, "ent": enterprises OID,
+                  "root": root dir,
                   "oids": [roots a pasted fragment is completed against],
                   "mr": front-coded root OID of each module, in the order of "modules"}
   <x>.bin        one file per index: every block, then every directory page, each gzipped on its own.
@@ -459,7 +460,9 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "aw": SUBSTR_WINDOW,  # a query longer than this is cut into windows, so the browser must know it
         "o": o_root,
         "idw": ID_DIGITS,  # width an object id is padded to in the table's directory
-        "e": enterprise_vendors(mods, vendors),
+        # the vendor as its index in "vendors", not its name: 453 numbers name 450 vendors that are all in
+        # that list already, and writing them out again cost 3.5 KB gzipped of the manifest
+        "e": {n: v_idx[name] for n, name in enterprise_vendors(mods, vendors).items()},
         "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it
         "mr": front_code(module_roots(mods)),  # each MIB's root OID, in this manifest's module order
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against

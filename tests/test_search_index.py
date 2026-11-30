@@ -62,6 +62,17 @@ def test_enterprise_vendors_name_an_arc_with_no_mib_under_it():
     assert enterprise_vendors([plain], {plain.id: "Other"}) == {}  # no page to offer
 
 
+def test_an_enterprise_names_its_vendor_by_index(tmp_path):
+    """453 enterprise numbers name 450 vendors, every one of which is in the manifest's vendor list
+    already. Writing the names out again beside the numbers cost 3.5 KB gzipped."""
+    cisco = Module("C-MIB", "cisco", "cisco/C-MIB", "pysmi", objects=[Obj("c", "1.3.6.1.4.1.9.1", "node")])
+    acme = Module("A-MIB", "acme", "acme/A-MIB", "pysmi", objects=[Obj("a", "1.3.6.1.4.1.777.1", "node")])
+    man = write_search_index(tmp_path, [acme, cisco], {cisco.id: "Cisco", acme.id: "Acme"})
+    assert man["vendors"] == ["Acme", "Cisco"]
+    assert man["e"] == {"9": 1, "777": 0}          # the position in that list, not the name
+    assert man["modules"][0] == ["A-MIB", 0, 0]    # as the module table has always named its vendor
+
+
 def test_every_modules_root_is_in_the_manifest(tmp_path):
     """A numeric query needs every root -- to say which MIBs live under an OID, and what a MIB that merely
     declares an object there is rooted at. It was a 27 KB file read in full by every such query; front

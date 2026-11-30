@@ -354,12 +354,16 @@
     var rest = q === ENTERPRISES ? "" : q.slice(ENTERPRISES.length + 1), n = rest.split(".")[0];
     return { num: n, oid: ENTERPRISES + "." + n, whole: rest.indexOf(".") >= 0 };
   }
+  // The manifest gives an enterprise number the vendor's position in `vendors` rather than its name, which
+  // the module table has always done and which saved writing 450 names out twice.
+  function entVendor(k) { return manifest.vendors[manifest.e[k]]; }
+
   // The vendors that arc points at: 1.3.6.1.4.1.441 offers 4413 (Broadcom) among any other number it starts.
   function oidVendors(arc) {
     if (!arc) return [];
     return Object.keys(manifest.e).filter(function (k) {
       return arc.whole ? k === arc.num : k.indexOf(arc.num) === 0;
-    }).map(function (k) { return vendor(k, manifest.e[k]); })
+    }).map(function (k) { return vendor(k, entVendor(k)); })
       .sort(function (a, b) { return +a.num - +b.num; });
   }
 
@@ -462,8 +466,8 @@
   // ---- name queries ----
   function nameVendors(lq) {
     var hits = Object.keys(manifest.e).filter(function (k) {
-      return manifest.e[k].toLowerCase().indexOf(lq) === 0;
-    }).map(function (k) { return vendor(k, manifest.e[k]); });
+      return entVendor(k).toLowerCase().indexOf(lq) === 0;
+    }).map(function (k) { return vendor(k, entVendor(k)); });
     hits.sort(function (a, b) { return (a.name.length - b.name.length) || cmp(a.name, b.name); });
     // two enterprise numbers can share a vendor page on purpose; it is one result
     return dedupe(hits, function (v) { return v.href; }, function (v) { return v; });

@@ -24,7 +24,7 @@ from .parse_pysmi import BASE_MIBS
 from .progress import Progress
 from .symbols import SymbolTable, build_tree, oid_key
 from .usage import Usage
-from .vendors import ENTERPRISES_OID, credit_rank, enterprise_number, is_standard, module_root_oid, slugify
+from .vendors import ENTERPRISES_OID, credit_key, enterprise_number, is_standard, module_root_oid, slugify
 
 STATIC = Path(__file__).parent / "static"
 ACCESS_ABBR = {"read-only": "RO", "read-write": "RW", "read-create": "RC", "not-accessible": "NA",
@@ -651,9 +651,9 @@ def write_sitemaps(out: Path, cfg: SiteConfig, sections: list[tuple[str, list[st
     return [f for f, _ in files]
 
 
-def write_oid_aliases(out: Path, cfg: SiteConfig, oids: list[tuple[str, str, int]]) -> int:
+def write_oid_aliases(out: Path, cfg: SiteConfig, oids: list[tuple[str, str, tuple[int, int]]]) -> int:
     """/oid/<OID>/ -> the page of the object with that OID. Several MIBs define the same OID (a vendor copy of
-    a standard table, two revisions of one MIB); the best-credited MIB wins (vendors.credit_rank, the same
+    a standard table, two revisions of one MIB); the best-credited MIB wins (vendors.credit_key, the same
     order the search index gives such a row), then the first by path, so the alias does not move between
     builds and search and /oid/ never disagree about who defines an OID."""
     best: dict[str, str] = {}
@@ -696,8 +696,8 @@ def render_site(out: Path, modules: list[Module], table: SymbolTable, vendors: d
     def used_objects(m: Module) -> int | None:
         return len(usage.objects[m.id]) if m.id in usage.objects else 0 if m.id in usage.modules else None
 
-    selected = select(mods, vendors, usage, examples, object_cap,
-                      table.import_counts())
+    weight = table.import_counts()
+    selected = select(mods, vendors, usage, examples, object_cap, weight)
     contexts = [mib_context(m, table, vendors.get(m.id, "Other"), examples.get(m.id, {}), cfg, all_tcs,
                             modified.get(m.id), used_objects(m), related_mibs(m, vendors.get(m.id, "Other"),
                                          by_vendor[slugify(vendors.get(m.id, "Other"))]),
@@ -712,7 +712,7 @@ def render_site(out: Path, modules: list[Module], table: SymbolTable, vendors: d
             object_pages.extend(objs)
             if date := modified.get(ctx["m"].id):
                 object_dates.update(dict.fromkeys(objs, date))
-            rank = credit_rank(ctx["m"], vendors.get(ctx["m"].id, ""))
+            rank = credit_key(ctx["m"], vendors.get(ctx["m"].id, ""), weight)
             oids.extend((oid, path, rank) for oid, path in mib_oids)
             progress.step()
         progress.close()

@@ -213,6 +213,17 @@ def credit_rank(m: Module, vendor: str) -> int:
     return 0 if is_standard(vendor) else 1 if m.dir == ROOT_DIR else 2
 
 
+def credit_key(m: Module, vendor: str, imported_by: dict[str, int] | None = None) -> tuple[int, int]:
+    """The order in which MIBs are credited for something several of them declare. `credit_rank` first, then
+    the one more MIBs import: five MIBs declare sysDescr and `classify` calls JANITZA-MIB a standards MIB,
+    because the shortest OID it declares is a mib-2 one, so rank alone ties it with SNMPv2-MIB.
+
+    Both the search index and the /oid/ aliases order by this. They must: whoever a search credits for an
+    OID is who /oid/<that OID>/ has to open, or the site contradicts itself.
+    """
+    return (credit_rank(m, vendor), -(imported_by or {}).get(m.id, 0))
+
+
 def module_root_oid(m: Module) -> str | None:
     for o in m.objects:
         if o.kind == "identity" and o.oid:

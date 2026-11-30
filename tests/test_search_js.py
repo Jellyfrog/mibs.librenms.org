@@ -158,7 +158,7 @@ def test_sections_split_vendors_mibs_and_objects(tmp_path):
     assert sorted(m["name"] for m in deep["mibs"]) == ["EdgeSwitch-INVENTORY-MIB", "NETGEAR-INVENTORY-MIB"]
     assert [o["name"] for o in deep["objects"]] == ["agentInventoryTraps", "agentInventoryCardMismatch",
                                                     "agentInventorySlotUp"]
-    assert deep["totals"] == {"vendors": 1, "mibs": 2, "objects": 3}
+    assert deep["totals"] == {"vendors": 1, "mibs": 2, "objects": 3, "text": 0}
     # an instance OID still reads as one, because a column can carry an index
     assert inst["best"]["name"] == "ifInOctets" and inst["best"]["instance"] == "5"
     assert inst["best"]["mib"] == "IF-MIB" and inst["branch"] is None
@@ -207,3 +207,29 @@ console.log(JSON.stringify({{
     assert res["past"] == [2, 3]
     assert res["before"] == [0]
     assert res["none"] == [3]        # the last block is the only one that could hold it
+
+
+@needs_node
+def test_full_text_finds_an_object_by_what_its_description_says(tmp_path):
+    """Nothing indexed the DESCRIPTION prose, so a word that appears only there found nothing at all."""
+    from mibsite.model import Module, Obj
+    from mibsite.search_index import write_search_index
+    objs = [Obj("cpqHeTemperatureCelsius", "1.3.6.1.4.1.232.6.2.6.8.1.4", "column",
+                description="The current reading in degrees Celsius, sampled hourly."),
+            Obj("sysUpTime", "1.3.6.1.2.1.1.3", "scalar",
+                description="Time since the system was last re-initialized."),
+            Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column",
+                description="The total number of octets received on the interface.")]
+    mods = [Module("T-MIB", "_root", "T-MIB", "pysmi", objects=objs)]
+    write_search_index(tmp_path / "data" / "search", mods, {mods[0].id: "Standards (IETF)"})
+    prose, prefix, two, miss, named = _engine(
+        tmp_path, "sampled", "hour", "degrees sampled", "degrees nonsense", "octets")
+    # a word only the description uses, resolved through the object table to a full result
+    assert [o["name"] for o in prose["text"]] == ["cpqHeTemperatureCelsius"]
+    assert [o["oid"] for o in prose["text"]] == ["1.3.6.1.4.1.232.6.2.6.8.1.4"]
+    assert prose["objects"] == []                      # the name says nothing about sampling
+    assert [o["name"] for o in prefix["text"]] == ["cpqHeTemperatureCelsius"]   # "hour" reaches "hourly"
+    assert [o["name"] for o in two["text"]] == ["cpqHeTemperatureCelsius"]      # both words must appear
+    assert miss["text"] == []                          # and one of them does not
+    # an object the name search already found is not repeated as a description hit
+    assert [o["name"] for o in named["objects"]] == ["ifInOctets"] and named["text"] == []

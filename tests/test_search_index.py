@@ -1,6 +1,7 @@
 import json
 from mibsite.model import Module, Obj
-from mibsite.search_index import extend_chars, extend_arcs, build_shards, shard_filename, write_search_index
+from mibsite.search_index import (build_shards, encode_roots, enterprise_vendors, extend_arcs, extend_chars,
+                                  module_rank, module_roots, oid_name, shard_filename, write_search_index)
 
 
 def test_extend():
@@ -36,7 +37,7 @@ def test_write_search_index(tmp_path):
     a = Module("IF-MIB", "_root", "IF-MIB", "pysmi", objects=[Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column")])
     b = Module("RFC1213-MIB", "_root", "RFC1213-MIB", "pysmi", objects=[Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column")])
     man = write_search_index(tmp_path, [a, b], {"_root/IF-MIB": "Standards (IETF)"}, max_bytes=50_000)
-    assert man["v"] == 2 and man["dirs"] == ["_root"]
+    assert man["v"] == 3 and man["dirs"] == ["_root"]
     assert man["modules"] == [["IF-MIB", 0, 1], ["RFC1213-MIB", 0, 0]] and man["vendors"] == ["", "Standards (IETF)"]
     assert json.loads((tmp_path / "manifest.json").read_text()) == man
     names = (tmp_path / "n" / "_.txt").read_text().splitlines()
@@ -65,3 +66,47 @@ def test_shards_respect_the_byte_budget(tmp_path):
         assert len(files) > 5
         for f in files:
             assert len(f.read_text().encode()) <= budget, f.name
+
+
+def test_oid_names_mark_what_cannot_hold_an_instance():
+    assert oid_name("ifInOctets", "column") == "ifInOctets"  # a row index goes below it
+    assert oid_name("sysDescr", "scalar") == "sysDescr"       # .0 goes below it
+    for kind in ("node", "table", "row", "notification", "group", "identity", "compliance"):
+        assert oid_name("x", kind) == "-x", kind
+
+
+def test_rank_puts_the_mib_people_mean_first(tmp_path):
+    """Everything that imports `enterprises` re-declares it at 1.3.6.1.4.1. The row has to credit the
+    standards MIB, not whichever vendor MIB sorts first, or a search for that OID answers at random."""
+    ent = Obj("enterprises", "1.3.6.1.4.1", "node")
+    acme = Module("ACME-MIB", "acme", "acme/ACME-MIB", "pysmi", objects=[ent])
+    smi = Module("SNMPv2-SMI", "_root", "SNMPv2-SMI", "pysmi", objects=[ent])
+    local = Module("LOCAL-MIB", "_root", "LOCAL-MIB", "pysmi", objects=[ent])
+    vendors = {smi.id: "Standards (IETF)", acme.id: "Acme", local.id: "Other"}
+    assert module_rank(smi, vendors[smi.id]) == 0
+    assert module_rank(local, vendors[local.id]) == 1  # a top-level MIB beats a vendor's own
+    assert module_rank(acme, vendors[acme.id]) == 2
+    man = write_search_index(tmp_path, [acme, local, smi], vendors)
+    assert man["modules"][2][0] == "SNMPv2-SMI"
+    # the standards MIB (module index 2) leads the row, so the browser's first match is the right one
+    assert (tmp_path / "o" / "_.txt").read_text() == "1.3.6.1.4.1\t-enterprises\t2,1,0\n"
+
+
+def test_enterprise_vendors_name_an_arc_with_no_mib_under_it():
+    cisco = Module("CISCO-SMI", "cisco", "cisco/CISCO-SMI", "pysmi", objects=[Obj("cisco", "1.3.6.1.4.1.9", "node")])
+    nine = Module("NINE-MIB", "cisco", "cisco/NINE-MIB", "pysmi", objects=[Obj("x", "1.3.6.1.4.1.9.1", "scalar")])
+    plain = Module("P-MIB", "p", "p/P-MIB", "pysmi", objects=[Obj("y", "1.3.6.1.2.1.99", "scalar")])
+    vendors = {cisco.id: "Cisco", nine.id: "Cisco", plain.id: "Other"}
+    assert enterprise_vendors([cisco, nine, plain], vendors) == {"9": ["Cisco", "cisco"]}
+    assert enterprise_vendors([plain], {plain.id: "Other"}) == {}  # no page to offer
+
+
+def test_module_roots_are_written_in_oid_order(tmp_path):
+    a = Module("A-MIB", "_root", "A-MIB", "pysmi", objects=[Obj("a", "1.3.6.1.4.1.10.1", "scalar")])
+    b = Module("B-MIB", "_root", "B-MIB", "pysmi", objects=[Obj("b", "1.3.6.1.4.1.9.1", "scalar")])
+    c = Module("C-MIB", "_root", "C-MIB", "pysmi", objects=[Obj("c", None, "scalar")])
+    roots = module_roots([a, b, c])
+    assert roots == [("1.3.6.1.4.1.9.1", 1), ("1.3.6.1.4.1.10.1", 0)]  # arc order, and C-MIB has no OID
+    assert encode_roots(roots) == "1.3.6.1.4.1.9.1\t1\n1.3.6.1.4.1.10.1\t0\n"
+    write_search_index(tmp_path, [a, b, c], {})
+    assert (tmp_path / "roots.txt").read_text() == encode_roots(module_roots([a, b, c]))

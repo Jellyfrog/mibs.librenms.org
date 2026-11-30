@@ -76,7 +76,9 @@ form.big .live-list{right:auto;width:100%}
 .vcard:hover{border-color:var(--red)}.vcard span{font-size:12px;color:var(--muted)}
 .hint{color:var(--muted);font-size:14px}
 #results ol{list-style:none;padding:0;margin:0}#results li{padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
-#results h2{font-size:16px;margin:16px 0 4px}#results small,#results code{color:var(--muted)}
+#results li:last-child{border-bottom:0}#results small,#results code{color:var(--muted)}
+#results .card{margin:16px 0}#results .card h2{font-size:16px}#results h2 .muted{font-weight:400;font-size:13px}
+#results .card>p:first-child{margin-top:0}#results .card>p:last-child{margin-bottom:0}
 .tag{display:inline-block;font-size:11px;padding:1px 8px;border-radius:999px;background:var(--code);color:var(--muted);font-weight:600}
 table.stats td,table.stats th{padding:4px 12px;text-align:left}
 

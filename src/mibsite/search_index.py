@@ -1,22 +1,35 @@
-"""Adaptive prefix-sharded static search index (format v2).
+"""Adaptive prefix-sharded static search index (format v3).
 
 Layout under data/search/:
-  manifest.json  {"v":2, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
-                  "n": front-coded name-shard prefixes, "o": front-coded OID-shard prefixes}
+  manifest.json  {"v":3, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
+                  "n": front-coded name-shard prefixes, "o": front-coded OID-shard prefixes,
+                  "e": {enterprise number: [vendor, slug]}}
+  roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
   n/<prefix>.txt one line per (name, oid):   name TAB oid-or-empty TAB modIdx[,modIdx...]
   o/<prefix>.txt one line per (oid, name):   oid-relative-to-prefix TAB name TAB modIdx[,modIdx...]
 A module URL is /mib/<dir>/<name>/. Front coding: entries joined by newline, each "<shared chars> <rest>"
 relative to the previous entry. Everything here exists to keep the files (and first search) small.
+
+roots.txt is fetched only for a numeric query. It answers "which MIBs live under this OID" exactly and
+at once, which the sharded index cannot: a broad branch spreads over hundreds of shard files, far more
+than a search can fetch.
+
+Two things in the OID index exist to keep a search honest about what it found. A name there is prefixed
+with "-" when the object cannot carry an instance, so a query below it is reported as an unregistered
+subtree rather than as an instance of it: 1.3.6.1.4.1.2136.2 is not `enterprises.2136.2`. And the module
+indexes on a row are ordered best first, so the OID that twenty MIBs re-declare is credited to the one
+people mean.
 """
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Callable
 
-from .model import Module
+from .model import ROOT_DIR, Module
 from .symbols import oid_key
+from .vendors import enterprise_number, module_root_oid, slugify
 
 
 def extend_chars(key: str, prefix: str) -> str | None:
@@ -100,11 +113,59 @@ def front_code(items: list[str]) -> str:
     return "\n".join(out)
 
 
-def _grouped(entries: list[tuple[str, tuple]]) -> list[tuple[str, list, int]]:
-    """Merge entries with the same (key, a, b) into one row listing every module index; attach its size."""
+# Kinds of object an instance OID can be built on: a scalar takes .0, a table column takes a row index.
+# A node, table, row, notification or group is a branch or paperwork — nothing is ever read at an OID below
+# it, so arcs below one mean an unregistered subtree, not an instance.
+INSTANCE_KINDS = frozenset({"scalar", "column"})
+NO_INSTANCE = "-"  # marks such a name in the OID index
+
+
+def oid_name(name: str, kind: str) -> str:
+    return name if kind in INSTANCE_KINDS else NO_INSTANCE + name
+
+
+def module_rank(m: Module, vendor: str) -> int:
+    """Which MIB to credit for a name or OID that several of them declare. Twenty MIBs re-declare
+    `enterprises` at 1.3.6.1.4.1 because they import it; the answer people want is the standards MIB that
+    defines it, not whichever vendor MIB happens to sort first."""
+    return 0 if vendor.startswith("Standards") else 1 if m.dir == ROOT_DIR else 2
+
+
+def module_roots(mods: list[Module]) -> list[tuple[str, int]]:
+    """(root OID, module index) for every module that has one, in OID order."""
+    roots = [(oid, i) for i, m in enumerate(mods) if (oid := module_root_oid(m))]
+    return sorted(roots, key=lambda r: (oid_key(r[0]), r[1]))
+
+
+def encode_roots(roots: list[tuple[str, int]]) -> str:
+    return "".join(f"{oid}\t{i}\n" for oid, i in roots)
+
+
+def enterprise_vendors(mods: list[Module], vendors: dict[str, str]) -> dict[str, list[str]]:
+    """IANA enterprise number -> [vendor, slug], for the vendors with a page here. An OID under
+    1.3.6.1.4.1.N that no MIB on this site defines can still be placed: the number says whose arc it is."""
+    counts: dict[int, Counter] = defaultdict(Counter)
+    for m in mods:
+        n = enterprise_number(module_root_oid(m))
+        if n is not None:
+            counts[n][vendors.get(m.id, "")] += 1
+    out: dict[str, list[str]] = {}
+    for n, names in sorted(counts.items()):
+        name = names.most_common(1)[0][0]  # a number can hold MIBs of more than one name; the common one wins
+        if name and name != "Other":
+            out[str(n)] = [name, slugify(name)]
+    return out
+
+
+def _grouped(entries: list[tuple[str, tuple]], rank: list[int] | None = None) -> list[tuple[str, list, int]]:
+    """Merge entries with the same (key, a, b) into one row listing every module index, best first; attach
+    its size. Row order decides which MIB a search credits, so `rank` (by module index) comes first."""
     merged: dict[tuple, list[int]] = {}
     for key, (a, b, idx) in entries:
         merged.setdefault((key, a, b), []).append(idx)
+    if rank is not None:
+        for idxs in merged.values():
+            idxs.sort(key=lambda i: (rank[i], i))
     return [(key, [a, b, idxs], len(_line(a, b or "", idxs))) for (key, a, b), idxs in merged.items()]
 
 
@@ -126,7 +187,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         for o in m.objects:
             name_entries.append((o.name.lower(), (o.name, o.oid or "-", idx)))  # "-": object without OID
             if o.oid:
-                oid_entries.append((o.oid, (o.oid, o.name, idx)))
+                oid_entries.append((o.oid, (o.oid, oid_name(o.name, o.kind), idx)))
     name_entries.sort(key=lambda e: (e[0], e[1][0], e[1][1] or "", e[1][2]))
     oid_entries.sort(key=lambda e: (oid_key(e[0]), e[1][1], e[1][2]))
 
@@ -134,16 +195,20 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     vendor_names = sorted({vendors.get(m.id, "") for m in mods})
     d_idx = {d: i for i, d in enumerate(dirs)}
     v_idx = {v: i for i, v in enumerate(vendor_names)}
-    n_prefixes = _write(out_dir / "n", build_shards(_grouped(name_entries), extend_chars, max_bytes), encode_names)
-    o_prefixes = _write(out_dir / "o", build_shards(_grouped(oid_entries), extend_arcs, max_bytes,
+    rank = [module_rank(m, vendors.get(m.id, "")) for m in mods]
+    n_prefixes = _write(out_dir / "n", build_shards(_grouped(name_entries, rank), extend_chars, max_bytes),
+                        encode_names)
+    o_prefixes = _write(out_dir / "o", build_shards(_grouped(oid_entries, rank), extend_arcs, max_bytes,
                                                     saving=lambda p, k: len(k) - len(relative_oid(k, p))), encode_oids)
     manifest = {
-        "v": 2,
+        "v": 3,
         "dirs": dirs,
         "vendors": vendor_names,
         "modules": [[m.name, d_idx[m.dir], v_idx[vendors.get(m.id, "")]] for m in mods],
         "n": front_code(n_prefixes),
         "o": front_code(o_prefixes),
+        "e": enterprise_vendors(mods, vendors),
     }
+    (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

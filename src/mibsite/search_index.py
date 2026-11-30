@@ -5,11 +5,15 @@ Layout under data/search/:
                   "n": front-coded first key of each name block,
                   "o": front-coded first OID of each OID block,
                   "a": front-coded first fragment of each substring block,
+                  "w": front-coded first word of each full-text block,
+                  "t": [first object id of each object-table block],
                   "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir,
                   "oids": [roots a pasted fragment is completed against]}
   roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
   n/<i>.txt      name block i:  <shared> <rest of name> TAB oid-or-empty TAB modIdx[,modIdx...]
   a/<i>.txt      substring block i: <shared> <rest of fragment> TAB what precedes it TAB modIdx[,...]
+  w/<i>.txt      full-text block i: <shared> <rest of word> TAB gaps between the ids whose text uses it
+  t/<i>.txt      object table block i, in id order, one line each:  name TAB oid TAB modIdx
   o/<i>.txt      OID block i:   <shared> <rest of OID>  TAB name        TAB modIdx[,modIdx...]
 
 Every key is sorted once and the run is cut into blocks of at most BLOCK_BYTES. The manifest holds the
@@ -44,7 +48,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from .model import ROOT_DIR, Module
+from .model import ROOT_DIR, Module, Obj
 from .symbols import oid_key
 from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_rank, enterprise_number, module_root_oid
 
@@ -171,6 +175,61 @@ def alias_entries(mods: list[Module]) -> list[tuple[str, str, str, int]]:
     return out
 
 
+# Full-text search over what an object's DESCRIPTION says, which no other index covers. Someone looking for
+# a temperature reading does not know it is called cpqHeTemperatureCelsius; they know the word "temperature".
+# 822,541 objects carry 79 MB of prose between them, in a vocabulary of 142,320 words of which only "the"
+# and "this" appear in more than a fifth of objects, so a word is usually a sharp filter.
+#
+# Objects are numbered in the order the object-page budget reaches them, so the lowest id is the most looked
+# up. That one choice does three jobs: the best matches are the smallest ids, so ranking is a numeric sort;
+# they sit together at the front of the object table, so reading them is one fetch rather than fifty; and
+# capping a word's postings keeps its best objects rather than an arbitrary slice.
+TEXT_WORD = re.compile(r"[a-z][a-z0-9]{2,}")
+MAX_POSTINGS = 2_000  # per word: beyond this the tail is noise, and the cap keeps the best of it
+MIN_WORD = 3
+
+
+def text_words(description: str | None) -> set[str]:
+    return set(TEXT_WORD.findall((description or "").lower()))
+
+
+def text_objects(mods: list[Module], order) -> list[tuple[int, Obj]]:
+    """(module index, object) for every object with a description, numbered by importance: id = position."""
+    idx_of = {m.id: i for i, m in enumerate(mods)}
+    out = []
+    for m in sorted(mods, key=order):
+        if not m.shows_objects:
+            continue  # its page lists no objects, so a result could not link to one
+        for o in m.objects:
+            if o.oid and o.description:
+                out.append((idx_of[m.id], o))
+    return out
+
+
+def text_table(objects: list[tuple[int, Obj]]) -> list[tuple[str, str, str]]:
+    """The object table, in id order. An id is a position, so no row stores one: the directory gives each
+    block's first id and the rest follow."""
+    return [("", f"{o.name}\t{o.oid}", str(idx)) for idx, o in objects]
+
+
+def text_postings(objects: list[tuple[int, Obj]], cap: int = MAX_POSTINGS) -> list[tuple[str, str, str]]:
+    """word -> the ids of the objects whose description uses it, as gaps between ids so the numbers stay
+    small. Ids rise with how little an object is looked up, so truncating at `cap` drops the least useful."""
+    by_word: dict[str, list[int]] = defaultdict(list)
+    for i, (_, o) in enumerate(objects):
+        for w in text_words(o.description):
+            if len(w) >= MIN_WORD and len(by_word[w]) < cap:
+                by_word[w].append(i)
+    rows = []
+    for w in sorted(by_word):
+        gaps, prev = [], 0
+        for i in by_word[w]:
+            gaps.append(str(i - prev))
+            prev = i
+        rows.append((w, w, ",".join(gaps)))
+    return rows
+
+
 def module_roots(mods: list[Module]) -> list[tuple[str, int]]:
     """(root OID, module index) for every module that has one, in OID order."""
     roots = [(oid, i) for i, m in enumerate(mods) if (oid := module_root_oid(m))]
@@ -219,16 +278,49 @@ def _rows(entries: list[tuple[str, str, str, int]], rank: list[tuple[int, int]])
             for (sk, key, payload), idxs in merged.items()]
 
 
-def _write(dir_: Path, blocks: list[list[tuple[str, str, str]]], dir_key=lambda k: k) -> list[str]:
-    """Write each block as <i>.txt and return the directory: the search key each block starts at."""
+def _write_rows(dir_: Path, rows: list[tuple[str, str, str]], max_bytes: int) -> list[str]:
+    """Write rows in order, cut into blocks of at most max_bytes, and return each block's first row number.
+
+    For the object table, whose key is a row's position rather than anything written down.
+    """
+    dir_.mkdir(parents=True, exist_ok=True)
+    first: list[str] = []
+    cur: list[str] = []
+    size, n = 0, 0
+
+    def flush() -> None:
+        (dir_ / f"{len(first)}.txt").write_text("".join(cur))
+        first.append(str(n - len(cur)))
+
+    for _, payload, extra in rows:
+        line = f"{payload}\t{extra}\n"
+        if cur and size + len(line.encode()) > max_bytes:
+            flush()
+            cur, size = [], 0
+        cur.append(line)
+        size += len(line.encode())
+        n += 1
+    if cur:
+        flush()
+    return first
+
+
+def _write(dir_: Path, blocks: list[list[tuple[str, str, str]]]) -> list[str]:
+    """Write each block as <i>.txt and return the directory: the whole sort key each block starts at.
+
+    The whole key, not just the part a query compares against. Rows are ordered by the key's later fields
+    too, so a run of rows sharing a searchable key can straddle a block boundary; every field is separated
+    by a tab, which sorts below every character a key can hold, so a query still compares as their prefix.
+    """
     dir_.mkdir(parents=True, exist_ok=True)
     for i, rows in enumerate(blocks):
         (dir_ / f"{i}.txt").write_text(encode_block(rows))
-    return [dir_key(rows[0][0]) for rows in blocks]
+    return [rows[0][0] for rows in blocks]
 
 
 def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, str],
-                       max_bytes: int = BLOCK_BYTES, imported_by: dict[str, int] | None = None) -> dict:
+                       max_bytes: int = BLOCK_BYTES, imported_by: dict[str, int] | None = None,
+                       order=None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     mods = sorted(modules, key=lambda m: (m.name.lower(), m.id))
     # Which MIB a row credits: the better-credited one, then the one more MIBs import. Five MIBs declare
@@ -256,6 +348,10 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     aliases = alias_entries(mods)
     a_first = _write(out_dir / "a", pack_blocks(_rows(aliases, rank), max_bytes))
     o_first = _write(out_dir / "o", pack_blocks(_rows(oid_entries, rank), max_bytes))
+    # full text: the words of every description, and the table the matching ids resolve through
+    texts = text_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
+    w_first = _write(out_dir / "w", pack_blocks(text_postings(texts), max_bytes))
+    t_first = _write_rows(out_dir / "t", text_table(texts), max_bytes)
     named = len({(e[1], e[2]) for e in aliases})
     manifest = {
         "v": 4,
@@ -263,6 +359,8 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "vendors": vendor_names,
         "modules": [[m.name, d_idx[m.dir], v_idx[vendors.get(m.id, "")]] for m in mods],
         "n": front_code(n_first),
+        "w": front_code(w_first),
+        "t": [int(i) for i in t_first],
         "a": front_code(a_first),
         "o": front_code(o_first),
         "e": enterprise_vendors(mods, vendors),
@@ -271,6 +369,8 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "root": ROOT_DIR,
     }
     print(f"  {len(aliases):,} substring keys over {named:,} names in {len(a_first):,} blocks")
+    print(f"  {len(w_first):,} full-text blocks over {len(texts):,} described objects, "
+          f"{len(t_first):,} table blocks")
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

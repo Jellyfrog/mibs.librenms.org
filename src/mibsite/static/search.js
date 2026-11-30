@@ -13,6 +13,8 @@
   var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
   var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
   var MIN_SUBSTRING = 3;   // below this a fragment matches too much to be worth the fetch
+  var TEXT_RESULTS = 40;   // description matches resolved per query: each needs a row of the object table
+  var TEXT_BLOCKS = 3;     // table blocks fetched to resolve them
   var MIN_OVERLAP = 2;     // one arc in common means nothing: every root ends in some small number
   var MAX_RESULTS = 200;  // rows kept per section
   var SHOWN = 50;         // rows shown per section on the results page
@@ -136,6 +138,26 @@
     });
     return out;
   }
+  // full-text block -> rows [word, [object ids]]. Ids are stored as the gaps between them, so the numbers
+  // stay small; they rise with how little an object is looked up, so the smallest are the best matches.
+  function parseWords(text) {
+    return blockRows(text).map(function (r) {
+      var ids = [], at = 0;
+      r[1].split(",").forEach(function (gap) { at += +gap; ids.push(at); });
+      return [r[0], ids];
+    });
+  }
+  // object table block -> rows [name, oid, modIdx], in id order. A row's id is its position, so the block
+  // stores none: the directory gives the id this block starts at.
+  function parseTable(text) {
+    var out = [];
+    text.split("\n").forEach(function (line) {
+      if (!line) return;
+      var f = line.split("\t");
+      out.push([f[0], f[1], +f[2]]);
+    });
+    return out;
+  }
   // roots.txt -> {list: [[oid, modIdx]] in arc order, rootOf: {modIdx: its root OID}}. Both are pure
   // functions of the file, so they are built once when it is parsed rather than on every keystroke.
   function parseRoots(text) {
@@ -157,7 +179,8 @@
       if (m.ent) ENTERPRISES = m.ent;
       if (m.root) ROOT_DIR = m.root;
       manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {}, oids: m.oids || [],
-                   n: frontDecode(m.n), o: frontDecode(m.o), a: frontDecode(m.a) };
+                   t: m.t || [], n: frontDecode(m.n), o: frontDecode(m.o), a: frontDecode(m.a),
+                   w: frontDecode(m.w) };
     });
     return loading;
   }
@@ -171,6 +194,12 @@
     return parsed["n" + i] || (parsed["n" + i] = getText(url("n/" + i + ".txt")).then(function (t) {
       return parseNames(t).map(function (r) { r.push(r[0].toLowerCase()); return r; }); // r[4] = lowercased name
     }));
+  }
+  function wordBlock(i) {
+    return parsed["w" + i] || (parsed["w" + i] = getText(url("w/" + i + ".txt")).then(parseWords));
+  }
+  function tableBlock(i) {
+    return parsed["t" + i] || (parsed["t" + i] = getText(url("t/" + i + ".txt")).then(parseTable));
   }
   function oidBlock(i) {
     return parsed["o" + i] || (parsed["o" + i] = getText(url("o/" + i + ".txt")).then(parseOids));
@@ -322,9 +351,10 @@
           branch: res.branch ? object(res.branch[2], res.branch[1], res.branch[0]) : null,
           enterprise: arc,
           allUnder: objects.every(function (o) { return o.under; }),
+          text: [], 
           vendors: vendors, mibs: mibs.slice(0, MAX_RESULTS).map(mibResult),
           objects: objects.slice(0, MAX_RESULTS),
-          totals: { vendors: vendors.length, mibs: mibs.length, objects: objects.length },
+          totals: { vendors: vendors.length, mibs: mibs.length, objects: objects.length, text: 0 },
           partial: partial || objects.length > MAX_RESULTS
         };
       });
@@ -366,6 +396,57 @@
   }
   function isStandard(r) { return (r.vendor || "").indexOf("Standards (") === 0; }
 
+  // Which object-table block holds an id, and where in it: the directory gives each block's first id.
+  function tableAt(id) {
+    var t = manifest.t, lo = 0, hi = t.length - 1, at = 0;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      if (t[mid] <= id) { at = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    return { block: at, row: id - t[at] };
+  }
+
+  // Full-text search over what the descriptions say. Every word of the query must appear, each matched as a
+  // prefix so "temp" reaches "temperature"; the ids that satisfy all of them are the answer, smallest first,
+  // and resolving them is a couple of fetches because the smallest ids sit together at the front.
+  function findText(lq) {
+    var terms = lq.split(/[^a-z0-9]+/).filter(function (t) { return t.length >= MIN_SUBSTRING; });
+    if (!terms.length || !manifest.w.length) return Promise.resolve([]);
+    return Promise.all(terms.map(function (term) {
+      var blocks = pickBlocks(manifest.w, term).slice(0, MAX_BLOCKS);
+      return Promise.all(blocks.map(wordBlock)).then(function (loaded) {
+        var ids = {};
+        [].concat.apply([], loaded).forEach(function (row) {
+          if (row[0].indexOf(term) === 0) row[1].forEach(function (id) { ids[id] = true; });
+        });
+        return ids;
+      });
+    })).then(function (sets) {
+      var ids = Object.keys(sets[0]).map(Number).filter(function (id) {
+        return sets.every(function (s) { return s[id]; });   // every word of the query, not just one
+      });
+      ids.sort(function (a, b) { return a - b; });           // the lowest id is the most looked-up object
+      ids = ids.slice(0, TEXT_RESULTS);
+      if (!ids.length) return [];
+      var want = {};
+      ids.forEach(function (id) {
+        var at = tableAt(id);
+        (want[at.block] = want[at.block] || []).push([id, at.row]);
+      });
+      var blocks = Object.keys(want).slice(0, TEXT_BLOCKS);
+      return Promise.all(blocks.map(function (b) { return tableBlock(+b); })).then(function (loaded) {
+        var out = [];
+        blocks.forEach(function (b, i) {
+          want[b].forEach(function (pair) {
+            var row = loaded[i][pair[1]];
+            if (row) { var o = object(row[2], row[0], row[1]); o.id = pair[0]; out.push(o); }
+          });
+        });
+        return out.sort(function (a, b2) { return a.id - b2.id; });
+      });
+    });
+  }
+
   function findName(q) {
     var lq = q.toLowerCase().replace(/^.*::/, "");
     var blocks = pickBlocks(manifest.n, lq), partial = blocks.length > MAX_BLOCKS;
@@ -377,19 +458,28 @@
                            function (r) { return object(r[2], r[0], r[1]); });
       var mibRows = rows.filter(function (r) { return r[3]; }), vendors = nameVendors(lq);
       var wanted = lq.length >= MIN_SUBSTRING;
-      return (wanted ? findSubstring(lq) : Promise.resolve([])).then(function (inside) {
-        var seen = {};
-        objects.forEach(function (o) { seen[o.name + "\t" + (o.oid || "")] = true; });
-        var extra = inside.filter(function (o) { return !seen[o.name + "\t" + (o.oid || "")]; });
-        var all = objects.concat(extra).sort(ranked(lq));
-        return { oid: false, query: q, best: null, branch: null, enterprise: null, allUnder: true,
-                 inside: extra.length,   // how many were found by substring rather than by prefix
-                 vendors: vendors.slice(0, MAX_RESULTS),
-                 mibs: mibRows.slice(0, MAX_RESULTS).map(function (r) { return mibOf(r[2]); }),
-                 objects: all.slice(0, MAX_RESULTS),
-                 totals: { vendors: vendors.length, mibs: mibRows.length, objects: all.length },
-                 partial: partial };
-      });
+      return Promise.all([wanted ? findSubstring(lq) : [], wanted ? findText(lq) : []])
+        .then(function (both) {
+          var inside = both[0], described = both[1];
+          // by name and MIB, not by OID: a substring row carries no OID and a description row does, so
+          // keying on one would let the same object through twice
+          var key = function (o) { return o.name + "\t" + o.mib; };
+          var seen = {};
+          objects.forEach(function (o) { seen[key(o)] = true; });
+          var extra = inside.filter(function (o) { return !seen[key(o)]; });
+          var all = objects.concat(extra).sort(ranked(lq));
+          all.forEach(function (o) { seen[key(o)] = true; });
+          // a description match whose name already matched is not a second result
+          var text = described.filter(function (o) { return !seen[key(o)]; });
+          return { oid: false, query: q, best: null, branch: null, enterprise: null, allUnder: true,
+                   inside: extra.length,   // how many were found by substring rather than by prefix
+                   vendors: vendors.slice(0, MAX_RESULTS),
+                   mibs: mibRows.slice(0, MAX_RESULTS).map(function (r) { return mibOf(r[2]); }),
+                   objects: all.slice(0, MAX_RESULTS), text: text,
+                   totals: { vendors: vendors.length, mibs: mibRows.length, objects: all.length,
+                             text: text.length },
+                   partial: partial };
+        });
     });
   }
 
@@ -494,6 +584,9 @@
           code(res.query) + ".</p>"
         : res.inside ? "<p class=\"hint\">" + res.inside.toLocaleString() + " of these have " +
           code(res.query) + " inside the name rather than at the start.</p>" : "");
+      html += section("Mentioned in a description", res.text, res.totals.text, res.text.length
+        ? "<p class=\"hint\">Objects whose description uses " + code(res.query) +
+          ", though the name does not.</p>" : "");
       if (res.partial) html += "<p class=\"hint\">This OID covers more of the tree than one search can read. " +
         "Type more arcs, or browse <a href=\"" + ROOT + "/oid/\">the OID tree</a>.</p>";
       out.innerHTML = html || "<p>No results.</p>";

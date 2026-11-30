@@ -12,6 +12,7 @@ from pathlib import Path
 from .asn1text import raw_descriptions, read_text, split_modules
 from .discover import discover
 from .model import EXTERNAL_DIR
+from .objects import importance
 from .parse import parse_all
 from .render import SiteConfig, render_site
 from .search_index import write_search_index
@@ -157,8 +158,11 @@ def build(librenms: Path, out: Path, base_url: str, jobs: int, only: str | None,
     # in the manifest's module table, so a shard cached from an earlier build read against a newer manifest
     # would name the wrong MIB; the version in the URL means the two can never be mixed.
     with phase("Writing search index"):
-        write_search_index(out / "data" / "search", modules, vendors,
-                           imported_by={mid: len(src) for mid, src in table.imported_by.items()})
+        # objects are numbered by the order the object-page budget reaches them, so the lowest full-text id
+        # is the most looked-up object: that is the ranking and the fetch locality in one
+        weight = {mid: len(src) for mid, src in table.imported_by.items()}
+        write_search_index(out / "data" / "search", modules, vendors, imported_by=weight,
+                           order=importance(usage, weight))
         index_v = _digest(out / "data" / "search" / "manifest.json")
     cfg = SiteConfig(base_url.rstrip("/"), _sha(librenms), dt.date.today().isoformat(), index_v)
     with phase("Rendering pages"):

@@ -9,8 +9,8 @@
   function url(p) { return BASE + p + (INDEX_V ? "?v=" + INDEX_V : ""); }
   var ENTERPRISES = "1.3.6.1.4.1";  // overwritten from the manifest, which the build writes
   var ROOT_DIR = "_root";           // LibreNMS's top-level mibs/ folder, likewise
-  var MAX_SHARDS = 8;     // shard files one query may fetch looking for the OID itself
-  var CHILD_SHARDS = 4;   // and while collecting what lies below it
+  var MAX_BLOCKS = 6;      // blocks one query may fetch; a block is one fetch of at most 50 KB
+  var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
   var MAX_RESULTS = 200;  // rows kept per section
   var SHOWN = 50;         // rows shown per section on the results page
   var LIVE_RESULTS = 8;
@@ -24,16 +24,26 @@
     return x.length - y.length;
   }
 
-  // All shards that can hold names starting with q: the longest shard prefix of q, then every deeper shard,
-  // shortest prefixes first (they hold the shortest, best-ranked names). Callers load at most MAX_SHARDS.
-  function pickNameShards(prefixes, q) {
-    var longest = null, below = [];
-    prefixes.forEach(function (p) {
-      if (q.indexOf(p) === 0 && (longest === null || p.length > longest.length)) longest = p;
-      if (p.length > q.length && p.indexOf(q) === 0) below.push(p);
-    });
-    below.sort(function (a, b) { return (a.length - b.length) || cmp(a, b); });
-    return (longest !== null ? [longest] : []).concat(below); // longest is never longer than q, below always is
+  // The directory holds the search key each block starts at. The block that can hold q is the last one
+  // starting at or before it; keys with prefix q then run on into the blocks that follow, for as long as
+  // their first key still begins with q.
+  function pickBlocks(first, q) {
+    var lo = 0, hi = first.length - 1, at = -1, out = [], i;
+    while (lo <= hi) {
+      var mid = (lo + hi) >> 1;
+      if (first[mid] <= q) { at = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (at >= 0) out.push(at);
+    for (i = at + 1; i < first.length && first[i].indexOf(q) === 0; i++) out.push(i);
+    return out;
+  }
+
+  // The OIDs above q, deepest first: an instance OID hangs off one of them. Each is a string prefix of q, so
+  // a deep one shares q's block and a shallow one needs a probe of its own.
+  function ancestors(q) {
+    var arcs = q.split("."), out = [], i;
+    for (i = arcs.length - 1; i > 0; i--) out.push(arcs.slice(0, i).join("."));
+    return out;
   }
 
   function isArcPrefix(p, q) { return p === "" || q === p || q.indexOf(p + ".") === 0; }
@@ -42,25 +52,7 @@
   // branch: 1.3.6.1.4.1.441 reaches 1.3.6.1.4.1.4413 and everything below it.
   function isStrPrefix(p, q) { return p.indexOf(q) === 0; }
 
-  // {above}: shards holding q or an OID above it, deepest first (the deepest holds q itself).
-  // {below}: shards holding OIDs that start with q, shortest first. A branch's contents are spread over the
-  // shards underneath it once its subtree outgrows one file, so they have to be fetched separately.
-  // Descendants of q come before shards that merely start with the same digits: 1.3.6.1.4.1.9 must read
-  // 1.3.6.1.4.1.9.1 before 1.3.6.1.4.1.97, or a query for Cisco answers with enterprise 97.
-  function pickOidShards(prefixes, q) {
-    var above = [], below = [];
-    prefixes.forEach(function (p) {
-      if (isArcPrefix(p, q)) above.push(p);
-      else if (isStrPrefix(p, q)) below.push(p);
-    });
-    above.sort(function (a, b) { return b.length - a.length; });
-    below.sort(function (a, b) {
-      return (isArcPrefix(q, a) ? 0 : 1) - (isArcPrefix(q, b) ? 0 : 1) || (a.length - b.length) || cmp(a, b);
-    });
-    return { above: above, below: below };
-  }
-
-  // What one shard's rows say about q: the object registered at q itself, the closest object above it, and
+  // What a block's rows say about q: the object registered at q itself, the closest object above it, and
   // the objects whose OID starts with q — each marked `under` when it is genuinely below q in the tree
   // rather than merely beginning with the same digits.
   function oidLookup(rows, q) {
@@ -82,7 +74,7 @@
     return { row: null, instance: "", branch: found.anc };
   }
 
-  // ---- index format v3 decoding (see search_index.py) ----
+  // ---- index format v4 decoding (see search_index.py) ----
   function frontDecode(s) {
     var out = [], prev = "";
     if (!s) return out;
@@ -93,26 +85,43 @@
     });
     return out;
   }
-  function lines(text, fn) {
-    var out = [];
+  // A block line is "<shared with the key before it> <rest of the key>\t<payload>".
+  function blockRows(text) {
+    var out = [], prev = "";
     text.split("\n").forEach(function (line) {
       if (!line) return;
-      var f = line.split("\t");
-      f[2].split(",").forEach(function (idx) { out.push(fn(f, +idx)); });
+      var sp = line.indexOf(" "), tab = line.indexOf("\t", sp);
+      prev = prev.slice(0, +line.slice(0, sp)) + line.slice(sp + 1, tab);
+      out.push([prev, line.slice(tab + 1)]);
     });
     return out;
   }
-  // name shard -> rows [name, oid|null, modIdx, isMib]; OID field "" = a MIB, "-" = an object with no known OID
-  function parseNames(text) {
-    return lines(text, function (f, i) { return [f[0], f[1] && f[1] !== "-" ? f[1] : null, i, f[1] === ""]; });
+  function expand(payload, fn) {
+    var t = payload.indexOf("\t"), head = payload.slice(0, t), out = [];
+    payload.slice(t + 1).split(",").forEach(function (i) { out.push(fn(head, +i)); });
+    return out;
   }
-  // OID shard -> rows [oid, name, modIdx, canHoldInstance]; OIDs are stored relative to the shard prefix, and
-  // a name marked "-" is an object nothing is ever read below
-  function parseOids(prefix, text) {
-    return lines(text, function (f, i) {
-      var nm = f[1], can = nm.charAt(0) !== "-";
-      return [f[0] ? (prefix ? prefix + "." + f[0] : f[0]) : prefix, can ? nm : nm.slice(1), i, can];
+  // name block -> rows [name, oid|null, modIdx, isMib]; the OID field is "" for a MIB and "-" for an object
+  // whose OID this parse tier could not resolve
+  function parseNames(text) {
+    var out = [];
+    blockRows(text).forEach(function (r) {
+      out.push.apply(out, expand(r[1], function (oid, i) {
+        return [r[0], oid && oid !== "-" ? oid : null, i, oid === ""];
+      }));
     });
+    return out;
+  }
+  // OID block -> rows [oid, name, modIdx, canHoldInstance]; a name marked "-" is never read below
+  function parseOids(text) {
+    var out = [];
+    blockRows(text).forEach(function (r) {
+      out.push.apply(out, expand(r[1], function (nm, i) {
+        var can = nm.charAt(0) !== "-";
+        return [r[0], can ? nm : nm.slice(1), i, can];
+      }));
+    });
+    return out;
   }
   // roots.txt -> {list: [[oid, modIdx]] in arc order, rootOf: {modIdx: its root OID}}. Both are pure
   // functions of the file, so they are built once when it is parsed rather than on every keystroke.
@@ -144,14 +153,15 @@
     if (!rootsLoading) rootsLoading = getText(url("roots.txt")).then(parseRoots);
     return rootsLoading;
   }
-  function file(p) { return (p === "" ? "_" : p) + ".txt"; }
-  // parsed rows are cached per shard, so typing more characters never re-parses a shard
-  function nameShard(p) {
-    return parsed["n" + p] || (parsed["n" + p] = getText(url("n/" + file(p))).then(function (t) {
+  // parsed rows are cached per block, so typing more characters never re-parses one
+  function nameBlock(i) {
+    return parsed["n" + i] || (parsed["n" + i] = getText(url("n/" + i + ".txt")).then(function (t) {
       return parseNames(t).map(function (r) { r.push(r[0].toLowerCase()); return r; }); // r[4] = lowercased name
     }));
   }
-  function oidShard(p) { return parsed["o" + p] || (parsed["o" + p] = getText(url("o/" + file(p))).then(function (t) { return parseOids(p, t); })); }
+  function oidBlock(i) {
+    return parsed["o" + i] || (parsed["o" + i] = getText(url("o/" + i + ".txt")).then(parseOids));
+  }
 
   // One result per distinct key; every later row with the same key only bumps `also`, which is how a MIB
   // object that twenty MIBs declare stays one row that says so.
@@ -229,30 +239,35 @@
 
   function findOid(q) {
     q = q.replace(/^\./, "").replace(/\.$/, "");
-    var picked = pickOidShards(manifest.o, q);
-    var above = picked.above.slice(0, MAX_SHARDS), below = picked.below.slice(0, CHILD_SHARDS);
-    var roots = loadRoots();   // independent of every shard fetch, so it rides alongside them
-    var children = [], partial = picked.below.length > below.length;
+    var blocks = pickBlocks(manifest.o, q), take = blocks.slice(0, MAX_BLOCKS);
+    var roots = loadRoots();   // independent of every block fetch, so it rides alongside them
+    var children = [], partial = blocks.length > take.length;
+    var found = { exact: null, anc: null };
 
-    // the deepest shard holds q, so the walk up stops at the first shard that knows it: usually one fetch
-    function walk(i) {
-      if (i >= above.length) return Promise.resolve({ row: null, instance: "", branch: null });
-      return oidShard(above[i]).then(function (rows) {
-        var found = oidLookup(rows, q);
-        children = children.concat(found.children);
-        return found.exact || found.anc ? resolve(found, q) : walk(i + 1);
-      });
+    function read(rows) {
+      var r = oidLookup(rows, q);
+      if (r.exact && !found.exact) found.exact = r.exact;   // rows list the best MIB first
+      if (r.anc && (!found.anc || r.anc[0].length > found.anc[0].length)) found.anc = r.anc;
+      children = children.concat(r.children);
     }
-    function kids(i) {
-      if (i >= below.length) return Promise.resolve();
+    // One binary search finds q, what lies below it and, because every ancestor is a string prefix of q,
+    // usually the object an instance hangs off as well: it sorts just before q.
+    function scan(i) {
+      if (i >= take.length) return Promise.resolve();
       if (children.length >= MAX_RESULTS) { partial = true; return Promise.resolve(); }
-      return oidShard(below[i]).then(function (rows) {
-        children = children.concat(oidLookup(rows, q).children);
-        return kids(i + 1);
-      });
+      return oidBlock(take[i]).then(function (rows) { read(rows); return scan(i + 1); });
     }
-    return walk(0).then(function (res) {
-      return kids(0).then(function () { return roots; }).then(function (roots) {
+    // A shallow ancestor sorts far from q, since everything under 1.3.6.1.4.1 lies between it and
+    // 1.3.6.1.4.1.2136.2. When q's own blocks carried none, probe the block each ancestor falls in.
+    function probe(list, i) {
+      if (found.exact || found.anc || i >= list.length || i >= ANCESTOR_PROBES) return Promise.resolve();
+      var at = pickBlocks(manifest.o, list[i]);
+      if (!at.length) return probe(list, i + 1);
+      return oidBlock(at[0]).then(function (rows) { read(rows); return probe(list, i + 1); });
+    }
+    return scan(0).then(function () { return probe(ancestors(q), 0); }).then(function () {
+      return roots.then(function (roots) {
+        var res = resolve(found, q);
         children.sort(function (a, b) { return oidCmp(a.row[0], b.row[0]) || cmp(a.row[1], b.row[1]); });
         var objects = dedupe(children, function (c) { return c.row[0]; }, function (c) {
           var o = object(c.row[2], c.row[1], c.row[0]);
@@ -289,9 +304,9 @@
 
   function findName(q) {
     var lq = q.toLowerCase().replace(/^.*::/, "");
-    var all = pickNameShards(manifest.n, lq), partial = all.length > MAX_SHARDS;
-    return Promise.all(all.slice(0, MAX_SHARDS).map(nameShard)).then(function (shards) {
-      var rows = [].concat.apply([], shards).filter(function (r) { return r[4].indexOf(lq) === 0; });
+    var blocks = pickBlocks(manifest.n, lq), partial = blocks.length > MAX_BLOCKS;
+    return Promise.all(blocks.slice(0, MAX_BLOCKS).map(nameBlock)).then(function (loaded) {
+      var rows = [].concat.apply([], loaded).filter(function (r) { return r[4].indexOf(lq) === 0; });
       rows.sort(function (a, b) { return (a[0].length - b[0].length) || cmp(a[0], b[0]); });
       var objects = dedupe(rows.filter(function (r) { return !r[3]; }),
                            function (r) { return r[0] + "\t" + (r[1] || ""); },
@@ -334,7 +349,7 @@
   }
 
   if (typeof module !== "undefined" && module.exports) { // node (tests): the engine, over a fetch shim
-    module.exports = { pickNameShards: pickNameShards, pickOidShards: pickOidShards, oidLookup: oidLookup,
+    module.exports = { pickBlocks: pickBlocks, ancestors: ancestors, oidLookup: oidLookup, blockRows: blockRows,
       resolve: resolve, frontDecode: frontDecode, parseNames: parseNames, parseOids: parseOids,
       parseRoots: parseRoots, oidCmp: oidCmp, find: find, meta: meta, li: li, section: section };
   }

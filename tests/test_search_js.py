@@ -10,15 +10,14 @@ JS = Path(__file__).parents[1] / "src/mibsite/static/search.js"
 def test_js_helpers():
     script = f"""
 const s = require({json.dumps(str(JS))});
+const dir = ["aa", "ifi", "ifindex", "ip", "zz"];           // a block directory: each block's first key
 const rows = [["1.3.6.1.2.1.2.2.1", "ifEntry", 0, false], ["1.3.6.1.2.1.2.2.1.10", "ifInOctets", 0, true]];
 const out = {{
-  names: s.pickNameShards(["", "i", "if", "ifi", "ip"], "if"),
-  namesShort: s.pickNameShards(["", "i", "if", "ifi", "ip"], "i"),
-  oids: s.pickOidShards(["", "1.3.6.1", "1.3.6.1.2.1.2", "1.3.6.1.4"], "1.3.6.1.2.1.2.2.1.10.5"),
-  partialArc: s.pickOidShards(["1.3.6.1.4.1", "1.3.6.1.4.1.4413", "1.3.6.1.4.1.4413.1", "1.3.6.1.4.1.9"],
-                              "1.3.6.1.4.1.441"),
-  wholeArc: s.pickOidShards(["1.3.6.1.4.1.9", "1.3.6.1.4.1.9.1", "1.3.6.1.4.1.97", "1.3.6.1.4.1.99"],
-                            "1.3.6.1.4.1.9"),
+  mid: s.pickBlocks(dir, "ifindex"),       // the block starting at the key itself
+  spans: s.pickBlocks(dir, "if"),          // a prefix whose matches run across two blocks
+  before: s.pickBlocks(dir, "a"),          // sorts before every block's first key
+  after: s.pickBlocks(dir, "zzz"),         // the last block may still hold it
+  ancestors: s.ancestors("1.3.6.1.2.1.2.2.1.10.5"),
   look: s.oidLookup(rows, "1.3.6.1.2.1.2.2.1.10.5"),
   instance: s.resolve(s.oidLookup(rows, "1.3.6.1.2.1.2.2.1.10.5"), "1.3.6.1.2.1.2.2.1.10.5"),
   belowNode: s.resolve(s.oidLookup([["1.3.6.1.4.1", "enterprises", 0, false]], "1.3.6.1.4.1.2136.2"),
@@ -28,16 +27,11 @@ const out = {{
 console.log(JSON.stringify(out));
 """
     res = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-    assert res["names"] == ["if", "ifi"]
-    assert res["namesShort"] == ["i", "if", "ip", "ifi"]  # shortest prefixes first
-    assert res["oids"] == {"above": ["1.3.6.1.2.1.2", "1.3.6.1", ""], "below": []}
-    # a half-typed arc still reaches the shards of every number it starts, shallowest first
-    assert res["partialArc"] == {"above": ["1.3.6.1.4.1"],
-                                "below": ["1.3.6.1.4.1.4413", "1.3.6.1.4.1.4413.1"]}
-    # a descendant of the query comes before a shard that merely starts with the same digits, or a search
-    # for Cisco (enterprise 9) answers out of enterprise 97
-    assert res["wholeArc"] == {"above": ["1.3.6.1.4.1.9"],
-                               "below": ["1.3.6.1.4.1.9.1", "1.3.6.1.4.1.97", "1.3.6.1.4.1.99"]}
+    assert res["mid"] == [2]
+    assert res["spans"] == [0, 1, 2]        # "aa" may hold if* at its tail; "ifi" and "ifindex" both begin with "if"
+    assert res["before"] == [0]             # block 0 can still hold keys that begin with "a"
+    assert res["after"] == [4]
+    assert res["ancestors"][:2] == ["1.3.6.1.2.1.2.2.1.10", "1.3.6.1.2.1.2.2.1"]  # deepest first
     assert res["look"]["anc"][1] == "ifInOctets" and res["look"]["exact"] is None
     assert res["instance"]["row"][1] == "ifInOctets" and res["instance"]["instance"] == "5"
     # nothing is ever read below a node, so 1.3.6.1.4.1.2136.2 is not an instance of `enterprises`
@@ -49,26 +43,32 @@ console.log(JSON.stringify(out));
 def test_js_decodes_python_index(tmp_path):
     from mibsite.model import Module, Obj
     from mibsite.search_index import write_search_index
-    objs = [Obj(f"o{i}", f"1.3.6.1.4.1.9.{i}", "scalar") for i in range(300)] + [Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column"),
-            Obj("noOid", None, "scalar")]
-    write_search_index(tmp_path, [Module("BIG-MIB", "acme", "acme/BIG-MIB", "pysmi", objects=objs)], {}, max_bytes=2_000)
-    o_prefixes = sorted(p.stem if p.stem != "_" else "" for p in (tmp_path / "o").iterdir())
+    objs = [Obj(f"o{i}", f"1.3.6.1.4.1.9.{i}", "scalar") for i in range(300)] + [
+        Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column"), Obj("noOid", None, "scalar")]
+    write_search_index(tmp_path, [Module("BIG-MIB", "acme", "acme/BIG-MIB", "pysmi", objects=objs)], {},
+                       max_bytes=2_000)
+    blocks = {d.name: len(list(d.iterdir())) for d in (tmp_path / "n", tmp_path / "o")}
     script = f"""
 const fs = require("fs"), s = require({json.dumps(str(JS))});
 const dir = {json.dumps(str(tmp_path))};
 const man = JSON.parse(fs.readFileSync(dir + "/manifest.json", "utf8"));
-const o = s.frontDecode(man.o), n = s.frontDecode(man.n);
-const rows = [];
-o.forEach(p => rows.push(...s.parseOids(p, fs.readFileSync(dir + "/o/" + (p || "_") + ".txt", "utf8"))));
-const names = [];
-n.forEach(p => names.push(...s.parseNames(fs.readFileSync(dir + "/n/" + (p || "_") + ".txt", "utf8"))));
-console.log(JSON.stringify({{o, rows, names}}));
+const read = (sub, n) => {{
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(fs.readFileSync(`${{dir}}/${{sub}}/${{i}}.txt`, "utf8"));
+  return out;
+}};
+const rows = [], names = [];
+read("o", {blocks["o"]}).forEach(t => rows.push(...s.parseOids(t)));
+read("n", {blocks["n"]}).forEach(t => names.push(...s.parseNames(t)));
+console.log(JSON.stringify({{n: s.frontDecode(man.n), o: s.frontDecode(man.o), rows, names}}));
 """
     res = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
-    assert res["o"] == o_prefixes
+    assert len(res["n"]) == blocks["n"] and len(res["o"]) == blocks["o"]  # one directory entry per block
     assert sorted(r[0] for r in res["rows"]) == sorted(o.oid for o in objs if o.oid)
     assert ["noOid", None, 0, False] in res["names"]  # an object without OID is not shown as a MIB
     assert ["o42", "1.3.6.1.4.1.9.42", 0, False] in res["names"] and ["BIG-MIB", None, 0, True] in res["names"]
+    # the directory is sorted, which is what makes the binary search legal
+    assert res["o"] == sorted(res["o"]) and res["n"] == sorted(res["n"])
 
 
 def _engine(tmp_path, *queries):
@@ -144,7 +144,7 @@ def test_a_half_typed_arc_finds_the_numbers_it_starts(tmp_path):
     assert [v["name"] for v in res["vendors"]] == ["Broadcom"]  # 4413 starts with 441
     assert [v["oid"] for v in res["vendors"]] == ["1.3.6.1.4.1.4413"]
     assert sorted(m["name"] for m in res["mibs"]) == ["EdgeSwitch-INVENTORY-MIB", "NETGEAR-INVENTORY-MIB"]
-    assert all(m["under"] for m in res["mibs"])  # their root OID begins with the query
+    assert all(m["under"] for m in res["mibs"])  # rooted under the query, not merely mentioning it
     assert [o["oid"] for o in res["objects"]][:2] == ["1.3.6.1.4.1.4413.1.1.13", "1.3.6.1.4.1.4413.1.1.13.0"]
     assert all(o["also"] == 1 for o in res["objects"])  # each declared by both MIBs, listed once
 

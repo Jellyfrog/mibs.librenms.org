@@ -32,9 +32,9 @@ def parse_with_regex(name: str, text: str, dir: str, file: str) -> Module | None
         desc = re.search(r'DESCRIPTION\s+"(.*?)"', body, re.S)
         obj = Obj(oname, None, _KIND.get(macro, "node"),
                   description=re.sub(r"[ \t]*\n[ \t]*", "\n", desc.group(1)).strip() if desc else None)
-        if value and all(v.isdigit() for v in value):
+        if value and all(v.isdecimal() for v in value):
             obj.oid = ".".join(value)
-        elif len(value) >= 2 and value[-1].isdigit():
+        elif len(value) >= 2 and value[-1].isdecimal():
             obj.parent_ref = (value[-2].split("(")[0], int(value[-1]))
         else:
             continue

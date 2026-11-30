@@ -492,3 +492,13 @@ def test_sitemaps_are_split_when_a_section_is_long(tmp_path):
     assert "<lastmod>2026-01-01</lastmod>" in (tmp_path / "sitemap-objects-1.xml").read_text()
     index = (tmp_path / "sitemap.xml").read_text()
     assert index.count("<sitemap>") == 3 and "sitemap-objects-3.xml</loc></sitemap>" in index
+
+
+def test_a_description_cannot_make_the_feed_unparseable():
+    """Three MIB descriptions in LibreNMS hold a character XML 1.0 forbids (a backspace, a 0x06), and
+    str.split() leaves them: it treats only whitespace as whitespace. One in a feed summary would make
+    feed.xml unparseable for every reader."""
+    from mibsite.render import clip
+    assert clip("speed\x08 of\x06 the fan") == "speed of the fan"
+    assert clip("a\x00b") == "ab"
+    assert clip("tab\there") == "tab here"   # real whitespace still collapses

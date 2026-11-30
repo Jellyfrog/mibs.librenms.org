@@ -30,7 +30,7 @@ def decode_value(tag: str, raw: str) -> tuple[str, str]:
             return name, b.decode("ascii")[:_MAX_LEN]
         text = ":".join(f"{c:02x}" for c in b[:64])
         return name, text + ("…" if len(b) > 64 else "")
-    if base == "67" and raw.isdigit():
+    if base == "67" and raw.isdecimal():
         return name, f"{raw} ({humanize_ticks(int(raw))})"
     return name, raw[:_MAX_LEN]
 

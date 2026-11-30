@@ -55,11 +55,28 @@ jobs:
         env:
           BASE_URL: ${{ steps.pages.outputs.base_url }}
         run: uv run mibsite build --librenms .cache/librenms --out site --base-url "https://${BASE_URL#*://}"
-      - name: Size guard (GitHub Pages limit 1 GB)
+      # What Pages actually checks is the artifact, not the directory. upload-pages-artifact wraps the site
+      # in an uncompressed tar, upload-artifact stores that compressed, and deploy-pages compares the stored
+      # size against 1 GiB (ONE_GIGABYTE in its index.js) -- a warning, not a refusal; the hard refusal is at
+      # 10 GB. `du -sb` is neither of those: tar adds a header and padding per file, about 1.1 KB each, so a
+      # site of 50,000 small files tars 7% larger, and a site that passed this guard at 950 MB could arrive
+      # over 1 GB. Build the artifact the same way the action does and measure that.
+      - name: Size guard (Pages warns over 1 GiB of compressed artifact; refuses over 10 GB)
         run: |
-          size=$(du -sb site | cut -f1)
-          echo "site size: $size bytes"
-          test "$size" -lt 950000000
+          tar --dereference --hard-dereference --directory site -cf "$RUNNER_TEMP/artifact.tar" \
+            --exclude=.git --exclude=.github .
+          tar_size=$(stat -c%s "$RUNNER_TEMP/artifact.tar")
+          gzip -c "$RUNNER_TEMP/artifact.tar" | wc -c > "$RUNNER_TEMP/artifact.gz.size"
+          gz_size=$(cat "$RUNNER_TEMP/artifact.gz.size")
+          rm -f "$RUNNER_TEMP/artifact.tar"
+          printf 'site %s B in %s files, tar %s B, compressed %s B (%s%% of 1 GiB)\n' \
+            "$(du -sb site | cut -f1)" "$(find site -type f | wc -l)" "$tar_size" "$gz_size" \
+            "$((gz_size * 100 / 1073741824))"
+          # 800 MB of compressed artifact: three quarters of the threshold the action warns at, so there is
+          # room for a build to grow before anyone has to think about it
+          test "$gz_size" -lt 800000000
+          # and the tar itself well inside the 10 GB the service refuses outright
+          test "$tar_size" -lt 5000000000
       - uses: actions/upload-pages-artifact@v5
         if: github.event_name != 'pull_request'
         with:

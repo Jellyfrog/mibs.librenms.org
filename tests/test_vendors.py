@@ -1,5 +1,5 @@
 from mibsite.model import Module, Obj
-from mibsite.vendors import (ALIASES, classify, legacy_slugs, module_root_oid,
+from mibsite.vendors import (ALIASES, classify, legacy_slugs, module_home, module_root_oid,
                              parse_enterprise_numbers, slugify)
 
 IANA = """PRIVATE ENTERPRISE NUMBERS
@@ -49,6 +49,55 @@ def test_classify():
 def test_root_oid_prefers_identity():
     m = _m("x", [Obj("a", "1.3.6.1.4.1.9.9", "node"), Obj("id", "1.3.6.1.4.1.9.9.1", "identity")])
     assert module_root_oid(m) == "1.3.6.1.4.1.9.9.1"
+
+
+def _cols(root, n, kind="column"):
+    return [Obj(f"c{i}", f"{root}.{i}", kind) for i in range(n)]
+
+
+def test_root_oid_follows_the_objects_not_the_borrowed_arcs():
+    # JANITZA-MIB: SMIv1, no MODULE-IDENTITY, writes out the path to its own subtree arc by arc and copies
+    # RFC 1213's system group. The shallowest OID it declares is the borrowed one.
+    m = _m("janitza", [Obj("iso", "1", "node"), Obj("org", "1.3", "node"), Obj("system", "1.3.6.1.2.1.1", "node"),
+                       Obj("janitza", "1.3.6.1.4.1.34278", "node"),
+                       *_cols("1.3.6.1.2.1.1", 3, "scalar"), *_cols("1.3.6.1.4.1.34278.1", 20, "scalar")])
+    assert module_root_oid(m) == "1.3.6.1.4.1.34278"
+    assert module_home(m) == "1.3.6.1.4.1.34278"
+
+
+def test_root_oid_overrides_an_identity_in_another_authoritys_arc():
+    # NETAPP-MIB registers its identity under the IETF's SNMPv2 arc and defines everything under its own.
+    m = _m("netapp", [Obj("id", "1.3.6.1.6.3.789", "identity"), Obj("netapp", "1.3.6.1.4.1.789", "node"),
+                      *_cols("1.3.6.1.4.1.789.1.1", 9)])
+    assert module_root_oid(m) == "1.3.6.1.4.1.789"
+
+
+def test_root_oid_keeps_an_identity_within_one_authority():
+    # IPV6-TCP-MIB is registered in the IETF's experimental arc and augments the standard tcp group. Its
+    # objects say nothing about ownership that its own identity does not, so the identity stands.
+    m = _m("_root", [Obj("id", "1.3.6.1.3.86", "identity"), Obj("t", "1.3.6.1.2.1.6.16", "table"),
+                     Obj("e", "1.3.6.1.2.1.6.16.1", "row"), *_cols("1.3.6.1.2.1.6.16.1", 6)])
+    assert module_root_oid(m) == "1.3.6.1.3.86"
+
+
+def test_root_oid_leaves_a_vendored_copy_of_a_standard_mib_alone():
+    # Half the MIBs that sit in a vendor's directory under a standards label belong there: the vendor ships
+    # its own copy of the standard MIB, and every object in it is the standard's.
+    m = _m("quanta", [Obj("id", "1.3.6.1.2.1.82", "identity"), *_cols("1.3.6.1.2.1.82.1.1", 12)])
+    assert module_root_oid(m) == "1.3.6.1.2.1.82"
+
+
+def test_a_registry_of_names_has_no_home():
+    # NETGEAR-REF-MIB and its like declare nothing but nodes, for several vendors' subtrees. There is no
+    # object to judge them by, so they keep the answer the shallowest declaration gives.
+    m = _m("netgear", [Obj("broadcom", "1.3.6.1.4.1.4413", "identity"), *_cols("1.3.6.1.4.1.4526", 40, "node")])
+    assert module_home(m) is None
+    assert module_root_oid(m) == "1.3.6.1.4.1.4413"
+
+
+def test_no_home_without_a_majority():
+    m = _m("x", [*_cols("1.3.6.1.4.1.1.1", 5), *_cols("1.3.6.1.4.1.2.1", 5)])
+    assert module_home(m) is None
 
 
 def test_slugify():

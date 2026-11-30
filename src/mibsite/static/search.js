@@ -9,13 +9,18 @@
   function url(p) { return BASE + p + (INDEX_V ? "?v=" + INDEX_V : ""); }
   var ENTERPRISES = "1.3.6.1.4.1";  // overwritten from the manifest, which the build writes
   var ROOT_DIR = "_root";           // LibreNMS's top-level mibs/ folder, likewise
-  var MAX_BLOCKS = 6;      // blocks one query may fetch; a block is one fetch of at most 50 KB
+  // Blocks one query may read out of an index. A block is at most 4 KB, so this is the same budget in
+  // bytes that six 50 KB blocks were: a broad prefix has to reach as far along the alphabet as it did, or
+  // it ranks an arbitrary slice of the run and misses the standards MIB further down.
+  var MAX_BLOCKS = 48;
+  var RUN_GAP = 4000;      // most unwanted bytes a request may read through to avoid another request
+  var ID_DIGITS = 9;       // width an object id is padded to in the table's directory; the manifest says
   var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
   var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
   var MIN_SUBSTRING = 3;   // below this a fragment matches too much to be worth the fetch
   var SUBSTR_WINDOW = 8;   // how much of a fragment a substring key holds; the manifest says for certain
   var RESOLVED = 40;       // matches resolved per index per query: each needs a row of the object table
-  var TABLE_BLOCKS = 12;   // table blocks fetched to resolve them; they hold 4 KB each, not 50
+  var TABLE_BLOCKS = 12;   // table blocks fetched to resolve them, nearby ones in one request
   var MIN_OVERLAP = 2;     // one arc in common means nothing: every root ends in some small number
   var MAX_RESULTS = 200;  // rows kept per section
   var SHOWN = 50;         // rows shown per section on the results page
@@ -170,9 +175,10 @@
       if (m.ent) ENTERPRISES = m.ent;
       if (m.root) ROOT_DIR = m.root;
       if (m.aw) SUBSTR_WINDOW = m.aw;
+      if (m.idw) ID_DIGITS = m.idw;
+      var root = function (r) { return r ? { keys: frontDecode(r.r), p: r.p } : { keys: [], p: [] }; };
       manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {}, oids: m.oids || [],
-                   t: m.t || [], n: frontDecode(m.n), o: frontDecode(m.o), a: frontDecode(m.a),
-                   w: frontDecode(m.w), stop: {} };
+                   t: root(m.t), n: root(m.n), o: root(m.o), a: root(m.a), w: root(m.w), stop: {} };
       (m.stop || []).forEach(function (w) { manifest.stop[w] = true; });
     });
     return loading;
@@ -182,25 +188,105 @@
     if (!rootsLoading) rootsLoading = getText(url("roots.txt")).then(parseRoots);
     return rootsLoading;
   }
+  // ---- reading a packed index ----
+  // An index is one file: every block, then the directory pages that say where the blocks are. The manifest
+  // carries only the root, one key per page, so what a query reads is a page and then the blocks it names.
+  // Each chunk was gzipped on its own by the build, so a range of the file is useful by itself; the host is
+  // never asked to encode a range, which is the one thing a CDN will not do faithfully.
+  var ranges = true;   // until a response says otherwise
+  function inflate(buf) {
+    return new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+  }
+  function rangeBuffer(name, off, len) {
+    return fetch(url(name + ".bin"), { headers: { Range: "bytes=" + off + "-" + (off + len - 1) } })
+      .then(function (r) {
+        if (r.status !== 206) {
+          // a 200 is the whole file, which for the substring index is 88 MB: drop it unread
+          if (r.body) r.body.cancel();
+          ranges = false;
+          throw new Error("range requests are not served here");
+        }
+        return r.arrayBuffer();
+      })
+      .catch(function () { return null; });
+  }
+  function rangeText(name, off, len) {
+    return rangeBuffer(name, off, len).then(function (b) { return b ? inflate(b) : ""; });
+  }
+
+  // A directory page -> [[first key of a block, its offset, its length]]
+  function parsePage(text) {
+    var out = [], prev = "";
+    if (!text) return out;
+    text.split("\n").forEach(function (line) {
+      var f = line.split("\t");          // offset, length, then the key, which holds tabs of its own
+      var key = line.slice(f[0].length + f[1].length + 2), sp = key.indexOf(" ");
+      prev = prev.slice(0, +key.slice(0, sp)) + key.slice(sp + 1);
+      out.push([prev, +f[0], +f[1]]);
+    });
+    return out;
+  }
+  // Directory pages by position in the root. They sit together at the end of the file, so the several a
+  // query of many results needs come back in one request.
+  function dirPages(name, root, at) {
+    return readChunks(name, at.map(function (i) { return [root.p[i * 2], root.p[i * 2 + 1]]; }), parsePage);
+  }
+
+  // The blocks of an index that can hold what a query matches, as [blockOffset, blockLength], in order.
+  function lookup(name, root, q) {
+    if (!ranges || !root || !root.keys.length) return Promise.resolve([]);
+    return dirPages(name, root, pickBlocks(root.keys, q)).then(function (loaded) {
+      var out = [];
+      loaded.forEach(function (page) {
+        pickBlocks(page.map(function (e) { return e[0]; }), q).forEach(function (b) {
+          out.push([page[b][1], page[b][2]]);
+        });
+      });
+      return out;
+    });
+  }
+
   // parsed rows are cached per block, so typing more characters never re-parses one
-  function nameBlock(i) {
-    return parsed["n" + i] || (parsed["n" + i] = getText(url("n/" + i + ".txt")).then(function (t) {
-      return parseNames(t).map(function (r) { r.push(r[0].toLowerCase()); return r; }); // r[4] = lowercased name
-    }));
+  function block(name, at, parse) {
+    var k = name + at[0];
+    return parsed[k] || (parsed[k] = rangeText(name, at[0], at[1]).then(parse));
   }
-  function wordBlock(i) {
-    return parsed["w" + i] || (parsed["w" + i] = getText(url("w/" + i + ".txt")).then(parsePostings));
+
+  // Chunks of an index file in as few requests as they can be had. What a query wants lies near together --
+  // a prefix or fragment runs through consecutive blocks, and the directory pages are side by side at the
+  // end of the file -- so neighbours are read together, and a gap too small to be worth another round trip
+  // is read through rather than split. Each chunk was gzipped on its own, so the bytes are sliced apart and
+  // inflated separately: a concatenation of gzip members is not something every browser will inflate as one
+  // stream. One cache serves pages and blocks alike, because an offset belongs to only one of them.
+  function readChunks(name, spans, parse) {
+    var todo = spans.filter(function (s) { return !parsed[name + s[0]]; });
+    todo.sort(function (a, b) { return a[0] - b[0]; });
+    var groups = [];
+    todo.forEach(function (s) {
+      var g = groups[groups.length - 1];
+      // Never read more waste than the group is worth. A prefix's or fragment's blocks touch, so they
+      // always join into one request; chunks scattered across the file, as the table rows of a query with
+      // many results are, each get their own. Reading through the gaps between those was measured: it
+      // saved a third of the requests and cost three quarters again as many bytes.
+      if (g && s[0] - (g.lo + g.len) <= Math.min(RUN_GAP, g.len)) g.len = s[0] + s[1] - g.lo;
+      else groups.push({ lo: s[0], len: s[1], of: [] });
+      groups[groups.length - 1].of.push(s);
+    });
+    groups.forEach(function (g) {
+      var buf = rangeBuffer(name, g.lo, g.len);
+      g.of.forEach(function (s) {
+        parsed[name + s[0]] = buf.then(function (b) {
+          if (!b) return parse("");
+          return inflate(b.slice(s[0] - g.lo, s[0] - g.lo + s[1])).then(parse);
+        });
+      });
+    });
+    return Promise.all(spans.map(function (s) { return parsed[name + s[0]]; }));
   }
-  function tableBlock(i) {
-    return parsed["t" + i] || (parsed["t" + i] = getText(url("t/" + i + ".txt")).then(parseTable));
+  function parseNameRows(t) {
+    return parseNames(t).map(function (r) { r.push(r[0].toLowerCase()); return r; });  // r[4] = lowercased
   }
-  function oidBlock(i) {
-    return parsed["o" + i] || (parsed["o" + i] = getText(url("o/" + i + ".txt")).then(parseOids));
-  }
-  // the substring index stores postings, exactly as the full text does, so it is read the same way
-  function fragmentBlock(i) {
-    return parsed["a" + i] || (parsed["a" + i] = getText(url("a/" + i + ".txt")).then(parsePostings));
-  }
+  function oidBlock(at) { return block("o", at, parseOids); }
 
   // One result per distinct key; every later row with the same key only bumps `also`, which is how a MIB
   // object that twenty MIBs declare stays one row that says so.
@@ -301,9 +387,8 @@
 
   function findOid(q) {
     q = q.replace(/^\./, "").replace(/\.$/, "");
-    var blocks = pickBlocks(manifest.o, q), take = blocks.slice(0, MAX_BLOCKS);
     var roots = loadRoots();   // independent of every block fetch, so it rides alongside them
-    var children = [], partial = blocks.length > take.length;
+    var take = [], children = [], partial = false;
     var found = { exact: null, anc: null };
 
     function read(rows) {
@@ -323,11 +408,16 @@
     // 1.3.6.1.4.1.2136.2. When q's own blocks carried none, probe the block each ancestor falls in.
     function probe(list, i) {
       if (found.exact || found.anc || i >= list.length || i >= ANCESTOR_PROBES) return Promise.resolve();
-      var at = pickBlocks(manifest.o, list[i]);
-      if (!at.length) return probe(list, i + 1);
-      return oidBlock(at[0]).then(function (rows) { read(rows); return probe(list, i + 1); });
+      return lookup("o", manifest.o, list[i]).then(function (at) {
+        if (!at.length) return probe(list, i + 1);
+        return oidBlock(at[0]).then(function (rows) { read(rows); return probe(list, i + 1); });
+      });
     }
-    return scan(0).then(function () { return probe(ancestors(q), 0); }).then(function () {
+    return lookup("o", manifest.o, q).then(function (blocks) {
+      take = blocks.slice(0, MAX_BLOCKS);
+      partial = blocks.length > take.length;
+      return scan(0);
+    }).then(function () { return probe(ancestors(q), 0); }).then(function () {
       return roots.then(function (roots) {
         var res = resolve(found, q);
         children.sort(function (a, b) { return oidCmp(a.row[0], b.row[0]) || cmp(a.row[1], b.row[1]); });
@@ -369,15 +459,17 @@
   // begins. A word of a query is matched as a prefix so "temp" reaches "temperature", and a fragment
   // shorter than the window likewise spans a run of keys -- two blocks for three characters, measured over
   // the corpus, and eleven at worst; a fragment of exactly the window length is one key in one block.
-  function postingsFor(dir, block, key) {
-    var blocks = pickBlocks(dir, key);
-    if (!blocks.length) return Promise.resolve({});
-    return Promise.all(blocks.slice(0, MAX_BLOCKS).map(block)).then(function (loaded) {
-      var ids = {};
-      [].concat.apply([], loaded).forEach(function (row) {
-        if (row[0].indexOf(key) === 0) row[1].forEach(function (id) { ids[id] = true; });
+  // Both indexes that answer in ids store a key's postings the same way, so one reader serves them.
+  function postingsFor(name, root, key) {
+    return lookup(name, root, key).then(function (blocks) {
+      if (!blocks.length) return {};
+      return readChunks(name, blocks.slice(0, MAX_BLOCKS), parsePostings).then(function (loaded) {
+        var ids = {};
+        [].concat.apply([], loaded).forEach(function (row) {
+          if (row[0].indexOf(key) === 0) row[1].forEach(function (id) { ids[id] = true; });
+        });
+        return ids;
       });
-      return ids;
     });
   }
 
@@ -396,30 +488,34 @@
   function fromTable(ids) {
     ids = ids.slice().sort(function (a, b) { return a - b; }).slice(0, RESOLVED);
     if (!ids.length) return Promise.resolve([]);
-    var want = {};
-    ids.forEach(function (id) {
-      var at = tableAt(id);
-      (want[at.block] = want[at.block] || []).push([id, at.row]);
+    if (!ranges || !manifest.t.keys.length) return Promise.resolve([]);
+    // Every id's directory page first, in one read: the ids a query resolves are spread through the table,
+    // so a page each would double the requests, and the pages are neighbours in the file.
+    var keys = ids.map(tableKey), at = [];
+    keys.forEach(function (k) {
+      var p = rootPage(manifest.t, k);
+      if (at.indexOf(p) < 0) at.push(p);
     });
-    var blocks = Object.keys(want).slice(0, TABLE_BLOCKS);
-    return Promise.all(blocks.map(function (b) { return tableBlock(+b); })).then(function (loaded) {
-      var out = [];
-      blocks.forEach(function (b, i) {
-        want[b].forEach(function (pair) {
-          var row = loaded[i][pair[1]];
-          if (row) { var o = object(row[2], row[0], row[1]); o.id = pair[0]; out.push(o); }
-        });
+    return dirPages("t", manifest.t, at).then(function (pages) {
+      var want = {};
+      ids.forEach(function (id, i) {
+        var page = pages[at.indexOf(rootPage(manifest.t, keys[i]))];
+        if (!page.length) return;
+        var e = inPage(page, keys[i]), k = e[1];  // one entry per block, keyed by where it starts
+        (want[k] = want[k] || { at: [e[1], e[2]], rows: [] }).rows.push([id, id - +e[0]]);
       });
-      return out.sort(function (a, b) { return a.id - b.id; });
+      var blocks = Object.keys(want).slice(0, TABLE_BLOCKS);
+      return readChunks("t", blocks.map(function (k) { return want[k].at; }), parseTable).then(function (loaded) {
+        var out = [];
+        blocks.forEach(function (k, i) {
+          want[k].rows.forEach(function (pair) {
+            var row = loaded[i][pair[1]];
+            if (row) { var o = object(row[2], row[0], row[1]); o.id = pair[0]; out.push(o); }
+          });
+        });
+        return out.sort(function (a, b) { return a.id - b.id; });
+      });
     });
-  }
-
-  // Whether a fragment reaches more of the index than one query may read, so that what came back is the
-  // alphabetically first slice of its key-run rather than all of it. Only a fragment shorter than the
-  // window can: a longer one is cut into whole keys, and a whole key is one block.
-  function fragmentPartial(lq) {
-    return lq.length >= MIN_SUBSTRING &&
-      pickBlocks(manifest.a, lq.slice(0, SUBSTR_WINDOW)).length > MAX_BLOCKS;
   }
 
   // Objects whose name merely contains the query: "octets" rather than "ifin", or "trolLast" out of the
@@ -427,24 +523,27 @@
   // must all match, the last one ending at the fragment's end so none of it goes unchecked. Position is not
   // checked, so that is a filter and not a proof: the names it finds are read and tested for the fragment.
   function findSubstring(lq) {
-    if (lq.length < MIN_SUBSTRING || !manifest.a.length) return Promise.resolve([]);
-    // A run wider than the budget cannot be answered from the part of it we could read: those are the
-    // alphabetically first continuations of the fragment, so "sta" would answer out of "stabilityIndex"
-    // and never reach "status". The prefix search has those names anyway, and `partial` says the list is
-    // short. Measured over the corpus this is the widest twentieth of three-character fragments and
-    // nothing longer.
-    if (fragmentPartial(lq)) return Promise.resolve([]);
+    var none = { rows: [], partial: false };
+    if (lq.length < MIN_SUBSTRING || !manifest.a.keys.length) return Promise.resolve(none);
     var keys = [], p;
     for (p = 0; p < lq.length; p += SUBSTR_WINDOW) {
       var key = lq.slice(Math.min(p, Math.max(0, lq.length - SUBSTR_WINDOW)), p + SUBSTR_WINDOW);
       if (keys.indexOf(key) < 0) keys.push(key);
     }
-    return Promise.all(keys.map(function (k) { return postingsFor(manifest.a, fragmentBlock, k); }))
-      .then(function (sets) {
-        return fromTable(intersect(sets));
-      }).then(function (found) {
-        return found.filter(function (o) { return o.name.toLowerCase().indexOf(lq) >= 0; });
-      });
+    // Only the first key can run through many blocks; the rest are whole windows, and a whole window is one
+    // block. A run wider than the budget cannot be answered from the part of it we could read -- those are
+    // the alphabetically first continuations, so "sta" would answer out of "stabilityIndex" and never reach
+    // "status" -- and the prefix search has those names anyway. The page this reads is cached, so asking
+    // again inside postingsFor costs nothing.
+    return lookup("a", manifest.a, keys[0]).then(function (run) {
+      if (run.length > MAX_BLOCKS) return { rows: [], partial: true };
+      return Promise.all(keys.map(function (k) { return postingsFor("a", manifest.a, k); }))
+        .then(function (sets) { return fromTable(intersect(sets)); })
+        .then(function (found) {
+          return { rows: found.filter(function (o) { return o.name.toLowerCase().indexOf(lq) >= 0; }),
+                   partial: false };
+        });
+    });
   }
 
   // What to show first, given a query matches some names at the start and others part way in. The MIB
@@ -459,19 +558,29 @@
         (forms.some(function (f) { return n.indexOf(f) === 0; }) ? 0 : 1);
     });
     return rows.sort(function (a, b) {
-      return (a.rank - b.rank) || (a.name.length - b.name.length) || cmp(a.name, b.name);
+      // the MIB breaks the last tie, so that two MIBs declaring one name come out in the same order every
+      // time rather than in whatever order the blocks holding them happened to arrive
+      return (a.rank - b.rank) || (a.name.length - b.name.length) || cmp(a.name, b.name) || cmp(a.mib, b.mib);
     });
   }
   function isStandard(r) { return (r.vendor || "").indexOf("Standards (") === 0; }
 
   // Which object-table block holds an id, and where in it: the directory gives each block's first id.
-  function tableAt(id) {
-    var t = manifest.t, lo = 0, hi = t.length - 1, at = 0;
-    while (lo <= hi) {
-      var mid = (lo + hi) >> 1;
-      if (t[mid] <= id) { at = mid; lo = mid + 1; } else hi = mid - 1;
-    }
-    return { block: at, row: id - t[at] };
+  function tableKey(id) {
+    var key = String(id);
+    while (key.length < ID_DIGITS) key = "0" + key;   // the table's keys are padded, so text order is id order
+    return key;
+  }
+  // Which root page an exact key falls in: arithmetic on what the manifest already holds, no fetch.
+  function rootPage(root, key) {
+    var keys = root.keys, lo = 0, hi = keys.length - 1, at = 0, mid;
+    while (lo <= hi) { mid = (lo + hi) >> 1; if (keys[mid] <= key) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+    return at;
+  }
+  function inPage(page, key) {
+    var l = 0, h = page.length - 1, b = 0, m;
+    while (l <= h) { m = (l + h) >> 1; if (page[m][0] <= key) { b = m; l = m + 1; } else h = m - 1; }
+    return page[b];
   }
 
   // Full-text search over what the descriptions say. Every word of the query must appear, each matched as a
@@ -482,8 +591,8 @@
       // a word the index left out as too common filters nothing, so it is not a reason to find nothing
       return t.length >= MIN_SUBSTRING && !manifest.stop[t];
     });
-    if (!terms.length || !manifest.w.length) return Promise.resolve([]);
-    return Promise.all(terms.map(function (t) { return postingsFor(manifest.w, wordBlock, t); }))
+    if (!terms.length || !manifest.w.keys.length) return Promise.resolve([]);
+    return Promise.all(terms.map(function (t) { return postingsFor("w", manifest.w, t); }))
       .then(function (sets) {
         return fromTable(intersect(sets));   // every word of the query, not just one
       });
@@ -501,13 +610,18 @@
 
   function findName(q, want) {
     var lq = q.toLowerCase().replace(/^.*::/, ""), forms = nameForms(lq);
-    var blocks = [], partial = false;
-    forms.forEach(function (f) {
-      var b = pickBlocks(manifest.n, f);
-      partial = partial || b.length > MAX_BLOCKS || fragmentPartial(f);
-      b.slice(0, MAX_BLOCKS).forEach(function (i) { if (blocks.indexOf(i) < 0) blocks.push(i); });
-    });
-    return Promise.all(blocks.map(nameBlock)).then(function (loaded) {
+    var partial = false;
+    return Promise.all(forms.map(function (f) { return lookup("n", manifest.n, f); })).then(function (runs) {
+      var blocks = [];
+      runs.forEach(function (run) {
+        partial = partial || run.length > MAX_BLOCKS;
+        run.slice(0, MAX_BLOCKS).forEach(function (at) {
+          if (!blocks.some(function (x) { return x[0] === at[0]; })) blocks.push(at);
+        });
+      });
+      blocks.sort(function (a, b) { return a[0] - b[0]; });   // one request wants them in file order
+      return readChunks("n", blocks, parseNameRows);
+    }).then(function (loaded) {
       var rows = [].concat.apply([], loaded).filter(function (r) {
         return forms.some(function (f) { return r[4].indexOf(f) === 0; });
       });
@@ -518,7 +632,8 @@
       var mibRows = rows.filter(function (r) { return r[3]; }), vendors = nameVendors(lq);
       var wanted = lq.length >= MIN_SUBSTRING;
       var fragments = wanted ? Promise.all(forms.map(findSubstring)).then(function (sets) {
-        return [].concat.apply([], sets);
+        sets.forEach(function (set) { partial = partial || set.partial; });
+        return [].concat.apply([], sets.map(function (set) { return set.rows; }));
       }) : Promise.resolve([]);
       return Promise.all([fragments, wanted && want.text ? findText(lq) : []])
         .then(function (both) {

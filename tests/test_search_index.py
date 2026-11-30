@@ -1,4 +1,5 @@
 import json
+from conftest import packed_text, read_packed
 from mibsite.model import Module, Obj
 from mibsite.search_index import (bare_name, indexed_objects, substring_keys, substring_postings,
                                   text_postings, block_line, encode_block, encode_roots, enterprise_vendors,
@@ -16,16 +17,16 @@ def test_write_search_index(tmp_path):
     a = Module("IF-MIB", "_root", "IF-MIB", "pysmi", objects=[Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column")])
     b = Module("RFC1213-MIB", "_root", "RFC1213-MIB", "pysmi", objects=[Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column")])
     man = write_search_index(tmp_path, [a, b], {"_root/IF-MIB": "Standards (IETF)"}, max_bytes=50_000)
-    assert man["v"] == 4 and man["dirs"] == ["_root"]
+    assert man["v"] == 5 and man["dirs"] == ["_root"]
     assert man["modules"] == [["IF-MIB", 0, 1], ["RFC1213-MIB", 0, 0]] and man["vendors"] == ["", "Standards (IETF)"]
     assert json.loads((tmp_path / "manifest.json").read_text()) == man
-    names = (tmp_path / "n" / "0.txt").read_text().splitlines()
+    names = read_packed(tmp_path / "n.bin", man["n"])[0][1].splitlines()
     assert "0 ifInOctets\t1.3.6.1.2.1.2.2.1.10\t0,1" in names  # same object in two MIBs = one row
     assert "0 IF-MIB\t\t0" in names
-    assert (tmp_path / "o" / "0.txt").read_text() == "0 1.3.6.1.2.1.2.2.1.10\tifInOctets\t0,1\n"
+    assert read_packed(tmp_path / "o.bin", man["o"])[0][1] == "0 1.3.6.1.2.1.2.2.1.10\tifInOctets\t0,1\n"
     # the directory holds each block's whole sort key, so a run of rows sharing a searchable key cannot
     # straddle a boundary unnoticed; a tab sorts below every character, so a query still compares as a prefix
-    assert man["n"].splitlines() == ["0 if-mib\tIF-MIB\t"]
+    assert man["n"]["r"].splitlines() == ["0 if-mib\tIF-MIB\t"]  # the root: one key per directory page
 
 
 def test_oid_names_mark_what_cannot_hold_an_instance():
@@ -49,7 +50,7 @@ def test_credit_rank_puts_the_mib_people_mean_first(tmp_path):
     man = write_search_index(tmp_path, [acme, local, smi], vendors)
     assert man["modules"][2][0] == "SNMPv2-SMI"
     # the standards MIB (module index 2) leads the row, so the browser's first match is the right one
-    assert (tmp_path / "o" / "0.txt").read_text() == "0 1.3.6.1.4.1\t-enterprises\t2,1,0\n"
+    assert read_packed(tmp_path / "o.bin", man["o"])[0][1] == "0 1.3.6.1.4.1\t-enterprises\t2,1,0\n"
 
 
 def test_enterprise_vendors_name_an_arc_with_no_mib_under_it():
@@ -95,8 +96,8 @@ def test_oids_are_stored_in_string_order(tmp_path):
     puts those matches next to each other; arc order scatters them behind 442, 443 and the rest."""
     objs = [Obj("a", "1.3.6.1.4.1.441", "scalar"), Obj("b", "1.3.6.1.4.1.4413", "scalar"),
             Obj("c", "1.3.6.1.4.1.442", "scalar"), Obj("d", "1.3.6.1.4.1.9", "scalar")]
-    write_search_index(tmp_path, [Module("M", "x", "x/M", "pysmi", objects=objs)], {})
-    text, prev, oids = (tmp_path / "o" / "0.txt").read_text(), "", []
+    man = write_search_index(tmp_path, [Module("M", "x", "x/M", "pysmi", objects=objs)], {})
+    text, prev, oids = packed_text(tmp_path / "o.bin", man["o"]), "", []
     for line in text.splitlines():
         shared, rest = line.split(" ", 1)
         prev = prev[: int(shared)] + rest.split("\t")[0]
@@ -130,8 +131,10 @@ def test_every_object_is_in_the_substring_index(tmp_path):
     assert rows["zzobj004"] == "41,1,1,1,1,1,1,1,1,1"  # zzObj0040-0049 are ids 41-50, as the gaps between
     assert "1.3.6.1" not in "".join(rows)             # no OID and no name is stored twice over
     man = write_search_index(tmp_path, [a, z], {})
-    lines = [l for f in sorted((tmp_path / "a").iterdir()) for l in f.read_text().splitlines()]
-    assert len(lines) == len(rows)                    # every key written, one row each
+    blocks = read_packed(tmp_path / "a.bin", man["a"])
+    assert sum(len(text.splitlines()) for _, text in blocks) == len(rows)   # every key, one row each
+    # the manifest holds one key per page of 64 blocks, not one per block
+    assert len(man["a"]["r"].splitlines()) == -(-len(blocks) // 64)
     assert man["aw"] == 8                             # and the window the browser must cut a query into
 
 
@@ -146,7 +149,7 @@ def test_credit_ties_go_to_the_mib_everything_imports(tmp_path):
     man = write_search_index(tmp_path, [janitza, snmpv2], vendors,
                              imported_by={snmpv2.id: 1400, janitza.id: 0})
     mods = [m[0] for m in man["modules"]]
-    row = next(line for line in (tmp_path / "n" / "0.txt").read_text().splitlines() if "sysDescr" in line)
+    row = next(line for line in packed_text(tmp_path / "n.bin", man["n"]).splitlines() if "sysDescr" in line)
     first = int(row.rsplit("\t", 1)[1].split(",")[0])
     assert mods[first] == "SNMPv2-MIB", row
 
@@ -173,8 +176,8 @@ def test_a_name_declared_twice_in_one_mib_counts_once(tmp_path):
     """A MIB may assign the same name to two OIDs (Obj.defined_twice). Two entries agreeing on everything a
     row is made of must not list that module twice, or the browser says "also in 1 other MIB" about it."""
     objs = [Obj("ifInOctets", "1.3.6.1.4.1.9.1", "scalar"), Obj("ifInOctets", "1.3.6.1.4.1.9.2", "scalar")]
-    write_search_index(tmp_path, [Module("D-MIB", "d", "d/D-MIB", "pysmi", objects=objs)], {})
-    for line in (tmp_path / "n" / "0.txt").read_text().splitlines():
+    man = write_search_index(tmp_path, [Module("D-MIB", "d", "d/D-MIB", "pysmi", objects=objs)], {})
+    for line in packed_text(tmp_path / "n.bin", man["n"]).splitlines():
         assert line.rsplit("\t", 1)[1] == "0", line
 
 
@@ -187,7 +190,21 @@ def test_ids_follow_the_order_the_caller_gives(tmp_path):
                  objects=[Obj("farThing", "1.3.6.1.4.1.9.1", "scalar", description="A counter.")])
     # alphabetically A-FAR-MIB leads; by importance the MIB everything imports does
     rank = {hub.id: 0, far.id: 1}.get
-    write_search_index(tmp_path, [hub, far], {}, order=lambda m: rank(m.id))
-    assert (tmp_path / "t" / "0.txt").read_text().splitlines()[0].startswith("hubThing")
-    write_search_index(tmp_path, [hub, far], {})          # the alphabetical fallback
-    assert (tmp_path / "t" / "0.txt").read_text().splitlines()[0].startswith("farThing")
+    man = write_search_index(tmp_path, [hub, far], {}, order=lambda m: rank(m.id))
+    assert packed_text(tmp_path / "t.bin", man["t"]).splitlines()[0].startswith("hubThing")
+    man = write_search_index(tmp_path, [hub, far], {})          # the alphabetical fallback
+    assert packed_text(tmp_path / "t.bin", man["t"]).splitlines()[0].startswith("farThing")
+
+
+def test_a_directory_page_can_be_read_on_its_own(tmp_path):
+    """Each page front-codes its keys from scratch and carries its blocks' offsets, so a query reads the one
+    page its key falls in and nothing before it. A page that coded against the page before would need them
+    all."""
+    from mibsite.search_index import PAGE_BLOCKS, pack
+    chunks = [f"row {i}\n" for i in range(PAGE_BLOCKS + 5)]
+    keys = [f"key{i:04d}" for i in range(len(chunks))]
+    root = pack(tmp_path / "x.bin", chunks, keys)
+    assert root["r"].splitlines() == ["0 key0000", "5 64"]        # two pages, their first keys front-coded
+    assert len(root["p"]) == 4                                     # offset and length of each
+    assert [k for k, _ in read_packed(tmp_path / "x.bin", root)] == keys
+    assert [t for _, t in read_packed(tmp_path / "x.bin", root)] == chunks

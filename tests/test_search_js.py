@@ -184,3 +184,26 @@ def test_a_pasted_fragment_is_completed_against_a_known_root(tmp_path):
     assert "completed" not in plain and plain["best"]["name"] == "broadcom"  # a whole OID is left alone
     # a fragment that overlaps no root by two arcs is not guessed at
     assert "completed" not in miss and miss["best"] is None and not miss["objects"]
+
+
+@needs_node
+def test_block_choice_covers_a_key_that_straddles_a_boundary():
+    """The run of rows sharing a searchable key can start inside one block and continue into the next, so
+    both must be read. With only the searchable part in the directory this was invisible: the block holding
+    `octets` + `ifIn` and the one holding `octets` + `sapEgQosPlcy` both looked like they began at "octets",
+    and a search for "octets" never found ifInOctets."""
+    script = f"""
+const s = require({json.dumps(str(JS))});
+const dir = ["aa\\tx", "octets\\tifIn", "octets\\tsapEgQosPlcy", "octs\\ty"];
+console.log(JSON.stringify({{
+  run: s.pickBlocks(dir, "octets"),
+  past: s.pickBlocks(dir, "octs"),
+  before: s.pickBlocks(dir, "a"),
+  none: s.pickBlocks(dir, "zz"),
+}}));
+"""
+    res = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert res["run"] == [0, 1, 2]   # block 0's tail may hold the start of the run; 1 and 2 hold the rest
+    assert res["past"] == [2, 3]
+    assert res["before"] == [0]
+    assert res["none"] == [3]        # the last block is the only one that could hold it

@@ -27,17 +27,16 @@
     return x.length - y.length;
   }
 
-  // The directory holds the search key each block starts at. The block that can hold q is the last one
-  // starting at or before it; keys with prefix q then run on into the blocks that follow, for as long as
-  // their first key still begins with q.
+  // The directory holds the search key each block starts at, so block i covers the keys from first[i] up to
+  // first[i+1]. The keys that begin with q are a run of their own, and a block is wanted when its range
+  // overlaps that run: it may start before q and end inside it, start inside it, or -- when one key holds
+  // more rows than a block -- share its first key with the blocks either side of it.
   function pickBlocks(first, q) {
-    var lo = 0, hi = first.length - 1, at = -1, out = [], i;
-    while (lo <= hi) {
-      var mid = (lo + hi) >> 1;
-      if (first[mid] <= q) { at = mid; lo = mid + 1; } else hi = mid - 1;
+    var upper = q + "\uffff", out = [], i;
+    for (i = 0; i < first.length && first[i] < upper; i++) {
+      // the block starts inside the run, or the run can begin in its tail
+      if (first[i].indexOf(q) === 0 || i + 1 === first.length || first[i + 1] > q) out.push(i);
     }
-    if (at >= 0) out.push(at);
-    for (i = at + 1; i < first.length && first[i].indexOf(q) === 0; i++) out.push(i);
     return out;
   }
 

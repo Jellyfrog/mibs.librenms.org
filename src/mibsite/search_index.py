@@ -198,7 +198,7 @@ def enterprise_vendors(mods: list[Module], vendors: dict[str, str]) -> dict[str,
     return out
 
 
-def _rows(entries: list[tuple[str, str, str, int]], rank: list[int]) -> list[tuple[str, str, str]]:
+def _rows(entries: list[tuple[str, str, str, int]], rank: list[tuple[int, int]]) -> list[tuple[str, str, str]]:
     """Merge entries that agree on (key, payload) into one row listing every module index, best first, and
     return them sorted and ready to pack. An object twenty MIBs declare is one row that names all twenty.
 
@@ -228,10 +228,14 @@ def _write(dir_: Path, blocks: list[list[tuple[str, str, str]]], dir_key=lambda 
 
 
 def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, str],
-                       max_bytes: int = BLOCK_BYTES) -> dict:
+                       max_bytes: int = BLOCK_BYTES, imported_by: dict[str, int] | None = None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     mods = sorted(modules, key=lambda m: (m.name.lower(), m.id))
-    rank = [credit_rank(m, vendors.get(m.id, "")) for m in mods]
+    # Which MIB a row credits: the better-credited one, then the one more MIBs import. Five MIBs declare
+    # sysDescr and `classify` calls JANITZA-MIB a standards MIB, because the shortest OID it declares is a
+    # mib-2 one, so credit alone ties it with SNMPv2-MIB and the alphabet hands the tie to Janitza.
+    weight = imported_by or {}
+    rank = [(credit_rank(m, vendors.get(m.id, "")), -weight.get(m.id, 0)) for m in mods]
     name_entries: list[tuple[str, str, str, int]] = []
     oid_entries: list[tuple[str, str, str, int]] = []
     for idx, m in enumerate(mods):
@@ -248,14 +252,11 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     vendor_names = sorted({vendors.get(m.id, "") for m in mods})
     d_idx = {d: i for i, d in enumerate(dirs)}
     v_idx = {v: i for i, v in enumerate(vendor_names)}
-    # the directory holds what a search compares against: a lowercased name, or an OID without its tiebreaks
-    n_first = _write(out_dir / "n", pack_blocks(_rows(name_entries, rank), max_bytes),
-                     lambda k: k.split("\t")[0])
+    n_first = _write(out_dir / "n", pack_blocks(_rows(name_entries, rank), max_bytes))
     aliases = alias_entries(mods)
-    a_first = _write(out_dir / "a", pack_blocks(_rows(aliases, rank), max_bytes), lambda k: k.split("\t")[0])
-    covered = len({(e[1], e[2]) for e in aliases})
-    o_first = _write(out_dir / "o", pack_blocks(_rows(oid_entries, rank), max_bytes),
-                     lambda k: k.split("\t")[0])
+    a_first = _write(out_dir / "a", pack_blocks(_rows(aliases, rank), max_bytes))
+    o_first = _write(out_dir / "o", pack_blocks(_rows(oid_entries, rank), max_bytes))
+    named = len({(e[1], e[2]) for e in aliases})
     manifest = {
         "v": 4,
         "dirs": dirs,
@@ -269,7 +270,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
-    print(f"  {len(aliases):,} substring keys over {covered:,} objects in {len(a_first):,} blocks")
+    print(f"  {len(aliases):,} substring keys over {named:,} names in {len(a_first):,} blocks")
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

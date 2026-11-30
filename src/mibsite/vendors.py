@@ -9,6 +9,7 @@ from .discover import EXTERNAL_DIR, ROOT_DIR
 from .model import Module
 
 IANA_URL = "https://www.iana.org/assignments/enterprise-numbers.txt"
+ENTERPRISES_OID = "1.3.6.1.4.1"  # IANA private enterprises: the arc below it is a registered vendor number
 _STANDARDS = [
     ("1.3.6.1.2.", "Standards (IETF)"), ("1.3.6.1.1.", "Standards (IETF)"),
     ("1.3.6.1.3.", "Standards (IETF experimental)"), ("1.3.6.1.5.", "Standards (IETF)"),
@@ -191,6 +192,20 @@ def load_enterprises(cache_dir: Path, max_age_days: int = 7) -> dict[int, str]:
         except OSError as e:
             print(f"warning: could not download IANA enterprise numbers: {e}")
     return parse_enterprise_numbers(f.read_text(encoding="utf-8", errors="replace")) if f.exists() else {}
+
+
+def is_standard(vendor: str) -> bool:
+    """Whether `classify` gave this MIB one of the standards labels from _STANDARDS. Several parts of the
+    build ask this; they must all ask it the same way, or they disagree about the same MIB."""
+    return vendor.startswith("Standards (") and vendor.endswith(")")
+
+
+def credit_rank(m: Module, vendor: str) -> int:
+    """Which MIB to credit for a name or an OID that several of them declare: a standards MIB, then one of
+    LibreNMS's top-level MIBs, then a vendor's own. Twenty MIBs re-declare `enterprises` at 1.3.6.1.4.1
+    because they import it, and the search index, the /oid/ aliases and the object pages must all land on
+    the same one or the site contradicts itself about who defines an OID."""
+    return 0 if is_standard(vendor) else 1 if m.dir == ROOT_DIR else 2
 
 
 def module_root_oid(m: Module) -> str | None:

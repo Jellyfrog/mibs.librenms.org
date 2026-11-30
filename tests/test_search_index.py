@@ -1,7 +1,8 @@
 import json
 from mibsite.model import Module, Obj
-from mibsite.search_index import (build_shards, encode_roots, enterprise_vendors, extend_arcs, extend_chars,
-                                  module_rank, module_roots, oid_name, shard_filename, write_search_index)
+from mibsite.search_index import (bare_name, build_shards, encode_roots, enterprise_vendors, extend_arcs, extend_chars,
+                                  module_roots, oid_name, shard_filename, write_search_index)
+from mibsite.vendors import credit_rank
 
 
 def test_extend():
@@ -75,7 +76,7 @@ def test_oid_names_mark_what_cannot_hold_an_instance():
         assert oid_name("x", kind) == "-x", kind
 
 
-def test_rank_puts_the_mib_people_mean_first(tmp_path):
+def test_credit_rank_puts_the_mib_people_mean_first(tmp_path):
     """Everything that imports `enterprises` re-declares it at 1.3.6.1.4.1. The row has to credit the
     standards MIB, not whichever vendor MIB sorts first, or a search for that OID answers at random."""
     ent = Obj("enterprises", "1.3.6.1.4.1", "node")
@@ -83,9 +84,9 @@ def test_rank_puts_the_mib_people_mean_first(tmp_path):
     smi = Module("SNMPv2-SMI", "_root", "SNMPv2-SMI", "pysmi", objects=[ent])
     local = Module("LOCAL-MIB", "_root", "LOCAL-MIB", "pysmi", objects=[ent])
     vendors = {smi.id: "Standards (IETF)", acme.id: "Acme", local.id: "Other"}
-    assert module_rank(smi, vendors[smi.id]) == 0
-    assert module_rank(local, vendors[local.id]) == 1  # a top-level MIB beats a vendor's own
-    assert module_rank(acme, vendors[acme.id]) == 2
+    assert credit_rank(smi, vendors[smi.id]) == 0
+    assert credit_rank(local, vendors[local.id]) == 1  # a top-level MIB beats a vendor's own
+    assert credit_rank(acme, vendors[acme.id]) == 2
     man = write_search_index(tmp_path, [acme, local, smi], vendors)
     assert man["modules"][2][0] == "SNMPv2-SMI"
     # the standards MIB (module index 2) leads the row, so the browser's first match is the right one
@@ -97,7 +98,7 @@ def test_enterprise_vendors_name_an_arc_with_no_mib_under_it():
     nine = Module("NINE-MIB", "cisco", "cisco/NINE-MIB", "pysmi", objects=[Obj("x", "1.3.6.1.4.1.9.1", "scalar")])
     plain = Module("P-MIB", "p", "p/P-MIB", "pysmi", objects=[Obj("y", "1.3.6.1.2.1.99", "scalar")])
     vendors = {cisco.id: "Cisco", nine.id: "Cisco", plain.id: "Other"}
-    assert enterprise_vendors([cisco, nine, plain], vendors) == {"9": ["Cisco", "cisco"]}
+    assert enterprise_vendors([cisco, nine, plain], vendors) == {"9": "Cisco"}  # the browser derives the slug
     assert enterprise_vendors([plain], {plain.id: "Other"}) == {}  # no page to offer
 
 
@@ -110,3 +111,20 @@ def test_module_roots_are_written_in_oid_order(tmp_path):
     assert encode_roots(roots) == "1.3.6.1.4.1.9.1\t1\n1.3.6.1.4.1.10.1\t0\n"
     write_search_index(tmp_path, [a, b, c], {})
     assert (tmp_path / "roots.txt").read_text() == encode_roots(module_roots([a, b, c]))
+
+
+def test_the_marker_does_not_decide_which_name_leads_an_oid():
+    """LibreNMS's RFC1213-MIB puts a node called ifSpecific on 1.3.6.1.2.1.2.2.1.1, where IF-MIB has the
+    column ifIndex. Ordering by the stored name would put "-ifSpecific" first, because "-" sorts before
+    every letter, and the browser credits the first row."""
+    assert bare_name("-ifSpecific") == "ifSpecific" and bare_name("ifIndex") == "ifIndex"
+    rfc = Module("RFC1213-MIB", "_root", "RFC1213-MIB", "pysmi",
+                 objects=[Obj("ifSpecific", "1.3.6.1.2.1.2.2.1.1", "node")])
+    ifmib = Module("IF-MIB", "_root", "IF-MIB", "pysmi",
+                   objects=[Obj("ifIndex", "1.3.6.1.2.1.2.2.1.1", "column")])
+    import tempfile
+    from pathlib import Path as P
+    with tempfile.TemporaryDirectory() as d:
+        write_search_index(P(d), [ifmib, rfc], {m.id: "Standards (IETF)" for m in (ifmib, rfc)})
+        rows = (P(d) / "o" / "_.txt").read_text().splitlines()
+    assert rows[0].split("\t")[1] == "ifIndex", rows

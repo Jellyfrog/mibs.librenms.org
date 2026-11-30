@@ -14,6 +14,7 @@ from collections import defaultdict
 from .model import Module
 from .symbols import oid_key
 from .usage import Usage
+from .vendors import is_standard
 
 # How many objects get a page. The budget is GitHub Pages' 1 GB, and the MIB pages and the search index
 # already use about 700 MB of it, so this is what is left rather than what would be nice: an object page and
@@ -22,10 +23,6 @@ from .usage import Usage
 MAX_PAGES = 22_000
 # kinds that hold or describe data; a plain node or an identity is a branch of the tree, not something to look up
 PAGE_KINDS = ("scalar", "column", "table", "row", "notification")
-
-
-def _standard(vendor: str) -> bool:
-    return vendor.startswith("Standards (")
 
 
 def select(mods: list[Module], vendors: dict[str, str], usage: Usage, examples: dict,
@@ -74,7 +71,7 @@ def select(mods: list[Module], vendors: dict[str, str], usage: Usage, examples: 
     for mid in sorted(usage.objects, key=lambda i: (-len(usage.objects[i]), i)):
         if mid in by_id:
             take(mid, by_oid(mid, usage.objects[mid]))
-    for m in sorted((m for m in mods if _standard(vendors.get(m.id, ""))), key=_importance):
+    for m in sorted((m for m in mods if is_standard(vendors.get(m.id, ""))), key=_importance):
         take(m.id, by_oid(m.id, kinds.get(m.id, {})))
     for mid, values in sorted(examples.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         if mid in by_id:

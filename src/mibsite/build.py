@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import fnmatch
 import shutil
 import subprocess
@@ -19,6 +20,11 @@ from .snmprec import collect_examples
 from .symbols import SymbolTable
 from .usage import collect_usage
 from .vendors import classify, legacy_slugs, load_enterprises
+
+
+def _digest(path: Path) -> str:
+    """Short content hash of the search manifest, used to version every index URL."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:10]
 
 
 def safe_clean(out: Path) -> None:
@@ -146,13 +152,17 @@ def build(librenms: Path, out: Path, base_url: str, jobs: int, only: str | None,
         dates = {"": file_dates(mibs_root), EXTERNAL_DIR: file_dates(extra) if extra else {}}
         modified = {m.id: d for m in modules if (d := dates[EXTERNAL_DIR if m.dir == EXTERNAL_DIR else ""].get(m.file))}
         print(f"  {len(modified):,} MIBs with a date")
-    cfg = SiteConfig(base_url.rstrip("/"), _sha(librenms), dt.date.today().isoformat())
     safe_clean(out)
+    # The index is written first so every page can carry its version. A search row names its MIB by position
+    # in the manifest's module table, so a shard cached from an earlier build read against a newer manifest
+    # would name the wrong MIB; the version in the URL means the two can never be mixed.
+    with phase("Writing search index"):
+        write_search_index(out / "data" / "search", modules, vendors)
+        index_v = _digest(out / "data" / "search" / "manifest.json")
+    cfg = SiteConfig(base_url.rstrip("/"), _sha(librenms), dt.date.today().isoformat(), index_v)
     with phase("Rendering pages"):
         caps = {"object_cap": object_pages} if object_pages is not None else {}
         render_site(out, modules, table, vendors, examples, cfg, jobs, usage, modified, vendor_redirects, **caps)
-    with phase("Writing search index"):
-        write_search_index(out / "data" / "search", modules, vendors)
     stats = {"modules": len(modules), "objects": sum(len(m.objects) for m in modules),
              "tiers": dict(tiers), "seconds": round(time.time() - t0), "bytes": report_size(out)}
     print(f"Built {out} in {stats['seconds']}s: {stats['modules']:,} MIBs, {stats['objects']:,} objects")

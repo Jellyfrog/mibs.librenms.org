@@ -17,6 +17,8 @@ const out = {{
   oids: s.pickOidShards(["", "1.3.6.1", "1.3.6.1.2.1.2", "1.3.6.1.4"], "1.3.6.1.2.1.2.2.1.10.5"),
   partialArc: s.pickOidShards(["1.3.6.1.4.1", "1.3.6.1.4.1.4413", "1.3.6.1.4.1.4413.1", "1.3.6.1.4.1.9"],
                               "1.3.6.1.4.1.441"),
+  wholeArc: s.pickOidShards(["1.3.6.1.4.1.9", "1.3.6.1.4.1.9.1", "1.3.6.1.4.1.97", "1.3.6.1.4.1.99"],
+                            "1.3.6.1.4.1.9"),
   look: s.oidLookup(rows, "1.3.6.1.2.1.2.2.1.10.5"),
   instance: s.resolve(s.oidLookup(rows, "1.3.6.1.2.1.2.2.1.10.5"), "1.3.6.1.2.1.2.2.1.10.5"),
   belowNode: s.resolve(s.oidLookup([["1.3.6.1.4.1", "enterprises", 0, false]], "1.3.6.1.4.1.2136.2"),
@@ -32,6 +34,10 @@ console.log(JSON.stringify(out));
     # a half-typed arc still reaches the shards of every number it starts, shallowest first
     assert res["partialArc"] == {"above": ["1.3.6.1.4.1"],
                                 "below": ["1.3.6.1.4.1.4413", "1.3.6.1.4.1.4413.1"]}
+    # a descendant of the query comes before a shard that merely starts with the same digits, or a search
+    # for Cisco (enterprise 9) answers out of enterprise 97
+    assert res["wholeArc"] == {"above": ["1.3.6.1.4.1.9"],
+                               "below": ["1.3.6.1.4.1.9.1", "1.3.6.1.4.1.97", "1.3.6.1.4.1.99"]}
     assert res["look"]["anc"][1] == "ifInOctets" and res["look"]["exact"] is None
     assert res["instance"]["row"][1] == "ifInOctets" and res["instance"]["instance"] == "5"
     # nothing is ever read below a node, so 1.3.6.1.4.1.2136.2 is not an instance of `enterprises`
@@ -138,7 +144,7 @@ def test_a_half_typed_arc_finds_the_numbers_it_starts(tmp_path):
     assert [v["name"] for v in res["vendors"]] == ["Broadcom"]  # 4413 starts with 441
     assert [v["oid"] for v in res["vendors"]] == ["1.3.6.1.4.1.4413"]
     assert sorted(m["name"] for m in res["mibs"]) == ["EdgeSwitch-INVENTORY-MIB", "NETGEAR-INVENTORY-MIB"]
-    assert all(m["under"] for m in res["mibs"])  # rooted under the query, not merely mentioning it
+    assert all(m["under"] for m in res["mibs"])  # their root OID begins with the query
     assert [o["oid"] for o in res["objects"]][:2] == ["1.3.6.1.4.1.4413.1.1.13", "1.3.6.1.4.1.4413.1.1.13.0"]
     assert all(o["also"] == 1 for o in res["objects"])  # each declared by both MIBs, listed once
 

@@ -3,7 +3,7 @@
 Layout under data/search/:
   manifest.json  {"v":3, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
                   "n": front-coded name-shard prefixes, "o": front-coded OID-shard prefixes,
-                  "e": {enterprise number: [vendor, slug]}}
+                  "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir}
   roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
   n/<prefix>.txt one line per (name, oid):   name TAB oid-or-empty TAB modIdx[,modIdx...]
   o/<prefix>.txt one line per (oid, name):   oid-relative-to-prefix TAB name TAB modIdx[,modIdx...]
@@ -29,7 +29,7 @@ from typing import Callable
 
 from .model import ROOT_DIR, Module
 from .symbols import oid_key
-from .vendors import enterprise_number, module_root_oid, slugify
+from .vendors import ENTERPRISES_OID, credit_rank, enterprise_number, module_root_oid
 
 
 def extend_chars(key: str, prefix: str) -> str | None:
@@ -124,11 +124,11 @@ def oid_name(name: str, kind: str) -> str:
     return name if kind in INSTANCE_KINDS else NO_INSTANCE + name
 
 
-def module_rank(m: Module, vendor: str) -> int:
-    """Which MIB to credit for a name or OID that several of them declare. Twenty MIBs re-declare
-    `enterprises` at 1.3.6.1.4.1 because they import it; the answer people want is the standards MIB that
-    defines it, not whichever vendor MIB happens to sort first."""
-    return 0 if vendor.startswith("Standards") else 1 if m.dir == ROOT_DIR else 2
+def bare_name(marked: str) -> str:
+    """The name without its marker. Rows are ordered by this, not by the stored name: "-" sorts before every
+    letter, so ordering by the marked name would put a marked row first at every OID two MIBs disagree
+    about, and the browser credits the first row."""
+    return marked[1:] if marked.startswith(NO_INSTANCE) else marked
 
 
 def module_roots(mods: list[Module]) -> list[tuple[str, int]]:
@@ -141,31 +141,30 @@ def encode_roots(roots: list[tuple[str, int]]) -> str:
     return "".join(f"{oid}\t{i}\n" for oid, i in roots)
 
 
-def enterprise_vendors(mods: list[Module], vendors: dict[str, str]) -> dict[str, list[str]]:
-    """IANA enterprise number -> [vendor, slug], for the vendors with a page here. An OID under
-    1.3.6.1.4.1.N that no MIB on this site defines can still be placed: the number says whose arc it is."""
+def enterprise_vendors(mods: list[Module], vendors: dict[str, str]) -> dict[str, str]:
+    """IANA enterprise number -> vendor, for the vendors with a page here. An OID under 1.3.6.1.4.1.N that no
+    MIB on this site defines can still be placed: the number says whose arc it is. The browser derives the
+    page slug, which is `slugify(vendor)` for every one of them."""
     counts: dict[int, Counter] = defaultdict(Counter)
     for m in mods:
         n = enterprise_number(module_root_oid(m))
         if n is not None:
             counts[n][vendors.get(m.id, "")] += 1
-    out: dict[str, list[str]] = {}
+    out: dict[str, str] = {}
     for n, names in sorted(counts.items()):
         name = names.most_common(1)[0][0]  # a number can hold MIBs of more than one name; the common one wins
         if name and name != "Other":
-            out[str(n)] = [name, slugify(name)]
+            out[str(n)] = name
     return out
 
 
-def _grouped(entries: list[tuple[str, tuple]], rank: list[int] | None = None) -> list[tuple[str, list, int]]:
-    """Merge entries with the same (key, a, b) into one row listing every module index, best first; attach
-    its size. Row order decides which MIB a search credits, so `rank` (by module index) comes first."""
+def _grouped(entries: list[tuple[str, tuple]]) -> list[tuple[str, list, int]]:
+    """Merge entries with the same (key, a, b) into one row listing every module index; attach its size.
+    Row order decides which MIB a search credits, so the caller sorts `entries` by rank first and this
+    preserves that order."""
     merged: dict[tuple, list[int]] = {}
     for key, (a, b, idx) in entries:
         merged.setdefault((key, a, b), []).append(idx)
-    if rank is not None:
-        for idxs in merged.values():
-            idxs.sort(key=lambda i: (rank[i], i))
     return [(key, [a, b, idxs], len(_line(a, b or "", idxs))) for (key, a, b), idxs in merged.items()]
 
 
@@ -188,17 +187,18 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
             name_entries.append((o.name.lower(), (o.name, o.oid or "-", idx)))  # "-": object without OID
             if o.oid:
                 oid_entries.append((o.oid, (o.oid, oid_name(o.name, o.kind), idx)))
-    name_entries.sort(key=lambda e: (e[0], e[1][0], e[1][1] or "", e[1][2]))
-    oid_entries.sort(key=lambda e: (oid_key(e[0]), e[1][1], e[1][2]))
+    # the last key is the module's rank, so the modules on a row come out best first
+    rank = [credit_rank(m, vendors.get(m.id, "")) for m in mods]
+    name_entries.sort(key=lambda e: (e[0], e[1][0], e[1][1] or "", rank[e[1][2]], e[1][2]))
+    oid_entries.sort(key=lambda e: (oid_key(e[0]), bare_name(e[1][1]), rank[e[1][2]], e[1][2]))
 
     dirs = sorted({m.dir for m in mods})
     vendor_names = sorted({vendors.get(m.id, "") for m in mods})
     d_idx = {d: i for i, d in enumerate(dirs)}
     v_idx = {v: i for i, v in enumerate(vendor_names)}
-    rank = [module_rank(m, vendors.get(m.id, "")) for m in mods]
-    n_prefixes = _write(out_dir / "n", build_shards(_grouped(name_entries, rank), extend_chars, max_bytes),
+    n_prefixes = _write(out_dir / "n", build_shards(_grouped(name_entries), extend_chars, max_bytes),
                         encode_names)
-    o_prefixes = _write(out_dir / "o", build_shards(_grouped(oid_entries, rank), extend_arcs, max_bytes,
+    o_prefixes = _write(out_dir / "o", build_shards(_grouped(oid_entries), extend_arcs, max_bytes,
                                                     saving=lambda p, k: len(k) - len(relative_oid(k, p))), encode_oids)
     manifest = {
         "v": 3,
@@ -208,6 +208,8 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "n": front_code(n_prefixes),
         "o": front_code(o_prefixes),
         "e": enterprise_vendors(mods, vendors),
+        "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it; see static/search.js
+        "root": ROOT_DIR,
     }
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))

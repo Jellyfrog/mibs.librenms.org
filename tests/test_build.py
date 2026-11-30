@@ -70,3 +70,19 @@ def test_site_size_report(fixtures_dir, tmp_path, monkeypatch, capsys):
     report_size(out)
     printed = capsys.readouterr().out
     assert "Site size:" in printed and "of the 950 MB budget" in printed
+
+
+def test_pages_carry_the_search_index_version(fixtures_dir, tmp_path, monkeypatch):
+    """A search row names its MIB by position in the manifest's module table, so a shard cached from an
+    earlier build must never be read against a newer manifest. Every index URL carries the manifest's hash,
+    which the pages hand to the script."""
+    import hashlib
+    import re
+    monkeypatch.setattr("mibsite.build.load_enterprises", lambda cache: {})
+    lib = _fake_librenms(fixtures_dir, tmp_path)
+    out = tmp_path / "site"
+    build(lib, out, "https://mibs.example.org", jobs=2, only=None, extra=None, cache=tmp_path / "cache")
+    want = hashlib.sha256((out / "data/search/manifest.json").read_bytes()).hexdigest()[:10]
+    attr = re.compile(rf'data-index="?{want}"?[ >]')   # the minifier drops quotes it does not need
+    assert attr.search((out / "search/index.html").read_text())
+    assert attr.search((out / "mib/GOOD-MIB/index.html").read_text())

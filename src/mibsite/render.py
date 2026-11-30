@@ -24,7 +24,7 @@ from .parse_pysmi import BASE_MIBS
 from .progress import Progress
 from .symbols import SymbolTable, build_tree, oid_key
 from .usage import Usage
-from .vendors import enterprise_number, module_root_oid, slugify
+from .vendors import ENTERPRISES_OID, credit_rank, enterprise_number, is_standard, module_root_oid, slugify
 
 STATIC = Path(__file__).parent / "static"
 ACCESS_ABBR = {"read-only": "RO", "read-write": "RW", "read-create": "RC", "not-accessible": "NA",
@@ -38,6 +38,7 @@ class SiteConfig:
     base_url: str
     librenms_sha: str
     build_date: str
+    index_v: str = ""  # content hash of the search manifest; see build.py
 
 
 def site_root(cfg: SiteConfig) -> str:
@@ -87,11 +88,11 @@ def smi_date(value: str) -> tuple[str, str] | None:
     return f"{y}-{mo}-{d}T{h}:{mi}Z", f"{y}-{mo}-{d}"
 
 
-def make_env(root: str = "") -> Environment:
+def make_env(root: str = "", index_v: str = "") -> Environment:
     env = Environment(loader=PackageLoader("mibsite", "templates"), autoescape=select_autoescape(["j2", "html"]),
                       trim_blocks=True, lstrip_blocks=True)
     env.globals.update(jsonld=jsonld, ACCESS_ABBR=ACCESS_ABBR, KIND_LABEL=KIND_LABEL, TIER_LABEL=TIER_LABEL, root=root,
-                       asset_v=asset_version())
+                       asset_v=asset_version(), index_v=index_v)
     env.filters["slug"] = slugify
     env.filters["enum_label"] = enum_label
     env.filters["type_link"] = type_link
@@ -142,7 +143,7 @@ def intro(m: Module, vendor: str, root_oid: str | None, imported_by: int, used_o
     themselves in a few words or not at all). Sentences are plain text; "tables" names the largest tables,
     which the page links to."""
     org = " ".join(((m.identity or {}).get("organization") or "").split())
-    if vendor.startswith("Standards (") and vendor.endswith(")"):
+    if is_standard(vendor):
         who = f"a standard SNMP MIB ({vendor[len('Standards ('):-1]})"
     elif vendor != "Other":
         who = f"an SNMP MIB from {vendor}"
@@ -312,7 +313,7 @@ def object_intro(o: Obj, m: Module, vendor: str, parent: Obj | None, used: bool)
     if parent is not None and o.kind in ("column", "row"):
         parts.append(f"of {parent.name}")
     parts.append(f"in the {m.name} SNMP MIB")
-    if vendor.startswith("Standards (") and vendor.endswith(")"):
+    if is_standard(vendor):
         parts.append(f"({vendor[len('Standards ('):-1]} standard)")
     elif vendor not in ("Other", "External"):
         parts.append(f"from {vendor}")
@@ -396,7 +397,7 @@ _WORKER: dict = {}
 
 
 def _init(cfg, out):
-    _WORKER.update(env=make_env(site_root(cfg)), cfg=cfg, out=out)
+    _WORKER.update(env=make_env(site_root(cfg), cfg.index_v), cfg=cfg, out=out)
 
 
 def _render_mib(ctx: dict) -> tuple[str, list[str], list[tuple[str, str]]]:
@@ -521,7 +522,7 @@ OID_NAMES = {
 # branch pages, each with the MIBs (or, under enterprises, the vendors) rooted below it
 OID_BRANCHES = ["1.3.6.1.2.1", "1.3.6.1.3", "1.3.6.1.4.1", "1.3.6.1.5", "1.3.6.1.6", "1.0.8802", "1.3.111",
                 "1.2.840.10006"]
-ENTERPRISES = "1.3.6.1.4.1"
+ENTERPRISES = ENTERPRISES_OID
 _NUMERIC_OID = re.compile(r"\d+(?:\.\d+)*")
 GUIDES = [
     ("/snmp/oids/", "guide_oids.html.j2", "How to read an SNMP OID",
@@ -650,12 +651,13 @@ def write_sitemaps(out: Path, cfg: SiteConfig, sections: list[tuple[str, list[st
     return [f for f, _ in files]
 
 
-def write_oid_aliases(out: Path, cfg: SiteConfig, oids: list[tuple[str, str, bool]]) -> int:
+def write_oid_aliases(out: Path, cfg: SiteConfig, oids: list[tuple[str, str, int]]) -> int:
     """/oid/<OID>/ -> the page of the object with that OID. Several MIBs define the same OID (a vendor copy of
-    a standard table, two revisions of one MIB); the standard MIB wins, then the first by path, so the alias
-    does not move between builds."""
+    a standard table, two revisions of one MIB); the best-credited MIB wins (vendors.credit_rank, the same
+    order the search index gives such a row), then the first by path, so the alias does not move between
+    builds and search and /oid/ never disagree about who defines an OID."""
     best: dict[str, str] = {}
-    for oid, path, standard in sorted(oids, key=lambda x: (not x[2], x[1])):
+    for oid, path, rank in sorted(oids, key=lambda x: (x[2], x[1])):
         if _NUMERIC_OID.fullmatch(oid):  # a lenient parse can leave something that is no OID; not a URL
             best.setdefault(oid, path)
     for oid, path in best.items():
@@ -710,13 +712,13 @@ def render_site(out: Path, modules: list[Module], table: SymbolTable, vendors: d
             object_pages.extend(objs)
             if date := modified.get(ctx["m"].id):
                 object_dates.update(dict.fromkeys(objs, date))
-            standard = vendors.get(ctx["m"].id, "").startswith("Standards (")
-            oids.extend((oid, path, standard) for oid, path in mib_oids)
+            rank = credit_rank(ctx["m"], vendors.get(ctx["m"].id, ""))
+            oids.extend((oid, path, rank) for oid, path in mib_oids)
             progress.step()
         progress.close()
     print(f"  {len(object_pages):,} object pages, {write_oid_aliases(out, cfg, oids):,} OID aliases")
 
-    env = make_env(site_root(cfg))
+    env = make_env(site_root(cfg), cfg.index_v)
     mib_groups = group_by_letter(mods, lambda m: m.name)
     letters = [letter for letter, _ in mib_groups]
     stats = {"modules": len(mods), "objects": sum(len(m.objects) for m in mods), "vendors": len(by_vendor),

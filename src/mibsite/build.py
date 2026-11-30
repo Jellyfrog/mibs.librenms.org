@@ -157,7 +157,8 @@ def build(librenms: Path, out: Path, base_url: str, jobs: int, only: str | None,
     # in the manifest's module table, so a shard cached from an earlier build read against a newer manifest
     # would name the wrong MIB; the version in the URL means the two can never be mixed.
     with phase("Writing search index"):
-        write_search_index(out / "data" / "search", modules, vendors)
+        write_search_index(out / "data" / "search", modules, vendors,
+                           imported_by={mid: len(src) for mid, src in table.imported_by.items()})
         index_v = _digest(out / "data" / "search" / "manifest.json")
     cfg = SiteConfig(base_url.rstrip("/"), _sha(librenms), dt.date.today().isoformat(), index_v)
     with phase("Rendering pages"):

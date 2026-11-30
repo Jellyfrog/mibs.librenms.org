@@ -22,7 +22,9 @@ def test_write_search_index(tmp_path):
     assert "0 ifInOctets\t1.3.6.1.2.1.2.2.1.10\t0,1" in names  # same object in two MIBs = one row
     assert "0 IF-MIB\t\t0" in names
     assert (tmp_path / "o" / "0.txt").read_text() == "0 1.3.6.1.2.1.2.2.1.10\tifInOctets\t0,1\n"
-    assert man["n"].splitlines() == ["0 if-mib"]  # the directory holds what a search compares against
+    # the directory holds each block's whole sort key, so a run of rows sharing a searchable key cannot
+    # straddle a boundary unnoticed; a tab sorts below every character, so a query still compares as a prefix
+    assert man["n"].splitlines() == ["0 if-mib\tIF-MIB\t"]
 
 
 def test_oid_names_mark_what_cannot_hold_an_instance():
@@ -125,3 +127,19 @@ def test_every_object_is_in_the_substring_index(tmp_path):
     text = "".join((tmp_path / "a" / f.name).read_text() for f in sorted((tmp_path / "a").iterdir()))
     assert "ifIn" in text and "zzObj0049" in text   # the obscure MIB is in there too
     assert "1.3.6.1.2.1.2.2.1.10" not in text       # and no OID is stored
+
+
+def test_credit_ties_go_to_the_mib_everything_imports(tmp_path):
+    """Five MIBs declare sysDescr, and `classify` labels JANITZA-MIB a standards MIB because the shortest
+    OID it declares is a mib-2 one. Credit alone therefore ties it with SNMPv2-MIB, and the alphabet handed
+    the tie to Janitza, so the site said sysDescr came from a Janitza power meter."""
+    obj = Obj("sysDescr", "1.3.6.1.2.1.1.1", "scalar")
+    janitza = Module("JANITZA-MIB", "janitza", "janitza/JANITZA-MIB", "pysmi", objects=[obj])
+    snmpv2 = Module("SNMPv2-MIB", "_root", "SNMPv2-MIB", "pysmi", objects=[obj])
+    vendors = {m.id: "Standards (IETF)" for m in (janitza, snmpv2)}   # as classify really labels them
+    man = write_search_index(tmp_path, [janitza, snmpv2], vendors,
+                             imported_by={snmpv2.id: 1400, janitza.id: 0})
+    mods = [m[0] for m in man["modules"]]
+    row = next(line for line in (tmp_path / "a" / "0.txt").read_text().splitlines() if "sys" in line)
+    first = int(row.rsplit("\t", 1)[1].split(",")[0])
+    assert mods[first] == "SNMPv2-MIB", row

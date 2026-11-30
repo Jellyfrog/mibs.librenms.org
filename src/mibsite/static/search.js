@@ -12,6 +12,7 @@
   var MAX_BLOCKS = 6;      // blocks one query may fetch; a block is one fetch of at most 50 KB
   var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
   var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
+  var MIN_SUBSTRING = 3;   // below this a fragment matches too much to be worth the fetch
   var MIN_OVERLAP = 2;     // one arc in common means nothing: every root ends in some small number
   var MAX_RESULTS = 200;  // rows kept per section
   var SHOWN = 50;         // rows shown per section on the results page
@@ -114,6 +115,17 @@
     });
     return out;
   }
+  // substring block -> rows [name, modIdx]. The key is a fragment of the name keeping its own
+  // capitalisation and the row stores what precedes it, so the name is the two joined and is never stored
+  // twice. There is no OID: a result does not need one to be shown or linked, and at 31 characters a row
+  // it is what put every object out of reach.
+  function parseAliases(text) {
+    var out = [];
+    blockRows(text).forEach(function (r) {
+      out.push.apply(out, expand(r[1], function (prefix, i) { return [prefix + r[0], i]; }));
+    });
+    return out;
+  }
   // OID block -> rows [oid, name, modIdx, canHoldInstance]; a name marked "-" is never read below
   function parseOids(text) {
     var out = [];
@@ -146,7 +158,7 @@
       if (m.ent) ENTERPRISES = m.ent;
       if (m.root) ROOT_DIR = m.root;
       manifest = { modules: m.modules, dirs: m.dirs, vendors: m.vendors, e: m.e || {}, oids: m.oids || [],
-                   n: frontDecode(m.n), o: frontDecode(m.o) };
+                   n: frontDecode(m.n), o: frontDecode(m.o), a: frontDecode(m.a) };
     });
     return loading;
   }
@@ -163,6 +175,9 @@
   }
   function oidBlock(i) {
     return parsed["o" + i] || (parsed["o" + i] = getText(url("o/" + i + ".txt")).then(parseOids));
+  }
+  function aliasBlock(i) {
+    return parsed["a" + i] || (parsed["a" + i] = getText(url("a/" + i + ".txt")).then(parseAliases));
   }
 
   // One result per distinct key; every later row with the same key only bumps `also`, which is how a MIB
@@ -327,6 +342,31 @@
     return dedupe(hits, function (v) { return v.href; }, function (v) { return v; });
   }
 
+  // Objects whose name merely contains the query, from the substring index. Fetched only when the prefix
+  // search came up thin, which is the sign that the query is a fragment: "octets" rather than "ifin".
+  function findSubstring(lq) {
+    var blocks = pickBlocks(manifest.a || [], lq);
+    if (!blocks.length) return Promise.resolve([]);
+    return Promise.all(blocks.slice(0, MAX_BLOCKS).map(aliasBlock)).then(function (loaded) {
+      var rows = [].concat.apply([], loaded);
+      return dedupe(rows.filter(function (r) { return r[0].toLowerCase().indexOf(lq) >= 0; }),
+                    function (r) { return r[0]; },
+                    function (r) { return object(r[1], r[0], null); });
+    });
+  }
+
+  // What to show first, given a query matches some names at the start and others part way in. The MIB
+  // decides before the match position does: "descr" matches fourteen vendor objects called `description`
+  // at their start, and none of them is the sysDescr that was being looked for.
+  function ranked(lq) {
+    return function (a, b) {
+      return (isStandard(a) ? 0 : 1) - (isStandard(b) ? 0 : 1)
+        || (a.name.toLowerCase().indexOf(lq) === 0 ? 0 : 1) - (b.name.toLowerCase().indexOf(lq) === 0 ? 0 : 1)
+        || (a.name.length - b.name.length) || cmp(a.name, b.name);
+    };
+  }
+  function isStandard(r) { return (r.vendor || "").indexOf("Standards (") === 0; }
+
   function findName(q) {
     var lq = q.toLowerCase().replace(/^.*::/, "");
     var blocks = pickBlocks(manifest.n, lq), partial = blocks.length > MAX_BLOCKS;
@@ -337,12 +377,20 @@
                            function (r) { return r[0] + "\t" + (r[1] || ""); },
                            function (r) { return object(r[2], r[0], r[1]); });
       var mibRows = rows.filter(function (r) { return r[3]; }), vendors = nameVendors(lq);
-      return { oid: false, query: q, best: null, branch: null, enterprise: null, allUnder: true,
-               vendors: vendors.slice(0, MAX_RESULTS),
-               mibs: mibRows.slice(0, MAX_RESULTS).map(function (r) { return mibOf(r[2]); }),
-               objects: objects.slice(0, MAX_RESULTS),
-               totals: { vendors: vendors.length, mibs: mibRows.length, objects: objects.length },
-               partial: partial };
+      var wanted = lq.length >= MIN_SUBSTRING;
+      return (wanted ? findSubstring(lq) : Promise.resolve([])).then(function (inside) {
+        var seen = {};
+        objects.forEach(function (o) { seen[o.name + "\t" + (o.oid || "")] = true; });
+        var extra = inside.filter(function (o) { return !seen[o.name + "\t" + (o.oid || "")]; });
+        var all = objects.concat(extra).sort(ranked(lq));
+        return { oid: false, query: q, best: null, branch: null, enterprise: null, allUnder: true,
+                 inside: extra.length,   // how many were found by substring rather than by prefix
+                 vendors: vendors.slice(0, MAX_RESULTS),
+                 mibs: mibRows.slice(0, MAX_RESULTS).map(function (r) { return mibOf(r[2]); }),
+                 objects: all.slice(0, MAX_RESULTS),
+                 totals: { vendors: vendors.length, mibs: mibRows.length, objects: all.length },
+                 partial: partial };
+      });
     });
   }
 
@@ -444,7 +492,9 @@
       // a string match is not always a descendant: 1.3.6.1.2.1.2.2.1.1 also begins 1.3.6.1.2.1.2.2.1.10
       html += section("Objects", res.objects, res.totals.objects, res.oid && res.objects.length
         ? "<p class=\"hint\">Objects " + (res.allUnder ? "at or below " : "whose OID begins with ") +
-          code(res.query) + ".</p>" : "");
+          code(res.query) + ".</p>"
+        : res.inside ? "<p class=\"hint\">" + res.inside.toLocaleString() + " of these have " +
+          code(res.query) + " inside the name rather than at the start.</p>" : "");
       if (res.partial) html += "<p class=\"hint\">This OID covers more of the tree than one search can read. " +
         "Type more arcs, or browse <a href=\"" + ROOT + "/oid/\">the OID tree</a>.</p>";
       out.innerHTML = html || "<p>No results.</p>";

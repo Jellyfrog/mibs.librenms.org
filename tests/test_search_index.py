@@ -1,6 +1,6 @@
 import json
 from mibsite.model import Module, Obj
-from mibsite.search_index import (bare_name, block_line, encode_block, encode_roots, enterprise_vendors,
+from mibsite.search_index import (alias_entries, bare_name, boundary_suffixes, block_line, encode_block, encode_roots, enterprise_vendors,
                                   module_roots, oid_name, pack_blocks, write_search_index)
 from mibsite.vendors import credit_rank
 
@@ -99,3 +99,29 @@ def test_oids_are_stored_in_string_order(tmp_path):
         prev = prev[: int(shared)] + rest.split("\t")[0]
         oids.append(prev)
     assert oids == ["1.3.6.1.4.1.441", "1.3.6.1.4.1.4413", "1.3.6.1.4.1.442", "1.3.6.1.4.1.9"]
+
+
+def test_boundary_suffixes_are_the_fragments_people_type():
+    """A suffix keeps the name's own capitalisation and comes back with what precedes it, so the index can
+    store the name once as the two halves."""
+    assert boundary_suffixes("ifInOctets") == [("InOctets", "if"), ("Octets", "ifIn")]
+    assert boundary_suffixes("sysDescr") == [("Descr", "sys")]
+    # only the last two words: nobody searches for "phydrvstatus"
+    assert boundary_suffixes("cpqDaPhyDrvStatus") == [("DrvStatus", "cpqDaPhy"), ("Status", "cpqDaPhyDrv")]
+    assert boundary_suffixes("ifIndex") == [("Index", "if")]
+    assert boundary_suffixes("a") == [] and boundary_suffixes("FOO") == []  # nothing to split
+
+
+def test_every_object_is_in_the_substring_index(tmp_path):
+    """It used to stop at a byte budget, reaching about half the objects. Storing a name as a key plus what
+    precedes it, leaving out the 31-character OID and keeping only trailing words brought all of them in."""
+    a = Module("A-MIB", "a", "a/A-MIB", "pysmi", objects=[Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column")])
+    z = Module("Z-MIB", "z", "z/Z-MIB", "pysmi",
+               objects=[Obj(f"zzObj{i:04d}Name", f"1.3.6.1.4.1.9.{i}", "scalar") for i in range(50)])
+    rows = alias_entries([a, z])
+    assert [r[1] for r in rows[:2]] == ["InOctets", "Octets"]
+    assert len(rows) == 2 + 50 * 2          # every object of every MIB, under each of its last two words
+    write_search_index(tmp_path, [a, z], {})
+    text = "".join((tmp_path / "a" / f.name).read_text() for f in sorted((tmp_path / "a").iterdir()))
+    assert "ifIn" in text and "zzObj0049" in text   # the obscure MIB is in there too
+    assert "1.3.6.1.2.1.2.2.1.10" not in text       # and no OID is stored

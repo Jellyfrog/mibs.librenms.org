@@ -4,10 +4,12 @@ Layout under data/search/:
   manifest.json  {"v":4, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
                   "n": front-coded first key of each name block,
                   "o": front-coded first OID of each OID block,
+                  "a": front-coded first fragment of each substring block,
                   "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir,
                   "oids": [roots a pasted fragment is completed against]}
   roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
   n/<i>.txt      name block i:  <shared> <rest of name> TAB oid-or-empty TAB modIdx[,modIdx...]
+  a/<i>.txt      substring block i: <shared> <rest of fragment> TAB what precedes it TAB modIdx[,...]
   o/<i>.txt      OID block i:   <shared> <rest of OID>  TAB name        TAB modIdx[,modIdx...]
 
 Every key is sorted once and the run is cut into blocks of at most BLOCK_BYTES. The manifest holds the
@@ -38,6 +40,7 @@ ordered best first, so the OID that twenty MIBs re-declare is credited to the on
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -47,6 +50,19 @@ from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_rank, enterprise_numbe
 
 
 BLOCK_BYTES = 50_000  # one block is one fetch, so this is the most a keystroke costs
+
+# Prefix search finds ifInOctets from "ifin"; it cannot find it from "octets", which is what people type when
+# they remember the counter and not the MIB. So each name is also filed under the suffixes that start at a
+# camelCase boundary, and the prefix search finds those too.
+#
+# Every object is in there, which took getting the row small enough. A key keeps the name's own capitalisation
+# and the row stores only what comes before it, so the name is the prefix plus the key and is never written
+# twice; and a row carries no OID, which averages 31 characters against the name's 23 and is not needed to
+# show a result or link to it. Keys stop at the last two words, so cpqDaPhyDrvStatus is filed under
+# "drvstatus" and "status" but not "phydrvstatus", which nobody types. Those three together are what bring
+# all 935,577 object rows from 273 MB to 41 MB, inside what the site's 950 MB budget has spare.
+ALIAS_WORDS = 2  # how many trailing words of a name become keys
+MIN_ALIAS = 4    # shorter fragments match too much to be worth the room
 
 
 def shared_prefix(a: str, b: str) -> int:
@@ -119,6 +135,40 @@ def bare_name(marked: str) -> str:
     letter, so ordering by the marked name would put a marked row first at every OID two MIBs disagree
     about, and the browser credits the first row."""
     return marked[1:] if marked.startswith(NO_INSTANCE) else marked
+
+
+_SEGMENT = re.compile(r"[A-Z]+(?![a-z])|[A-Z][a-z0-9]*|[a-z0-9]+")
+
+
+def boundary_suffixes(name: str, words: int = ALIAS_WORDS) -> list[tuple[str, str]]:
+    """(suffix, what precedes it) for the last `words` word boundaries of a camelCase identifier, longest
+    first, never the whole name: ifInOctets -> [("InOctets", "if"), ("Octets", "ifIn")]. These are the
+    fragments someone types from memory.
+
+    The suffix keeps its own capitalisation, so the name is the prefix plus the suffix and the index need
+    not store it again; searching is case-insensitive either way. A fragment starting inside a word,
+    "ctet", is deliberately not indexed: it would multiply the index for queries nobody type.
+    """
+    starts = [m.start() for m in _SEGMENT.finditer(name)][1:]
+    return [(name[i:], name[:i]) for i in starts[-words:] if len(name) - i >= MIN_ALIAS]
+
+
+def alias_entries(mods: list[Module]) -> list[tuple[str, str, str, int]]:
+    """Index entries for the substring index: every object of every MIB, under each of its trailing words.
+
+    A row carries what a result needs — the name, as the key plus this prefix, and the MIB — so a fragment
+    hit costs the one fetch a prefix hit costs rather than a second lookup to resolve it.
+    """
+    out: list[tuple[str, str, str, int]] = []
+    for idx, m in enumerate(mods):
+        if not m.shows_objects:
+            continue
+        for o in m.objects:
+            if not o.oid:
+                continue
+            for suffix, prefix in boundary_suffixes(o.name):
+                out.append((f"{suffix.lower()}\t{prefix}", suffix, prefix, idx))
+    return out
 
 
 def module_roots(mods: list[Module]) -> list[tuple[str, int]]:
@@ -201,6 +251,9 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     # the directory holds what a search compares against: a lowercased name, or an OID without its tiebreaks
     n_first = _write(out_dir / "n", pack_blocks(_rows(name_entries, rank), max_bytes),
                      lambda k: k.split("\t")[0])
+    aliases = alias_entries(mods)
+    a_first = _write(out_dir / "a", pack_blocks(_rows(aliases, rank), max_bytes), lambda k: k.split("\t")[0])
+    covered = len({(e[1], e[2]) for e in aliases})
     o_first = _write(out_dir / "o", pack_blocks(_rows(oid_entries, rank), max_bytes),
                      lambda k: k.split("\t")[0])
     manifest = {
@@ -209,12 +262,14 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "vendors": vendor_names,
         "modules": [[m.name, d_idx[m.dir], v_idx[vendors.get(m.id, "")]] for m in mods],
         "n": front_code(n_first),
+        "a": front_code(a_first),
         "o": front_code(o_first),
         "e": enterprise_vendors(mods, vendors),
         "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
+    print(f"  {len(aliases):,} substring keys over {covered:,} objects in {len(a_first):,} blocks")
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

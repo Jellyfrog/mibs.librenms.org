@@ -63,13 +63,15 @@ jobs:
       # over 1 GB. Build the artifact the same way the action does and measure that.
       - name: Size guard (Pages warns over 1 GiB of compressed artifact; refuses over 10 GB)
         run: |
-          tar --dereference --hard-dereference --directory site -cf "$RUNNER_TEMP/artifact.tar" \
-            --exclude=.git --exclude=.github .
-          tar_size=$(stat -c%s "$RUNNER_TEMP/artifact.tar")
-          gz_size=$(gzip -c "$RUNNER_TEMP/artifact.tar" | wc -c)
-          rm -f "$RUNNER_TEMP/artifact.tar"
+          # one pass over the site: writing a 1 GB tar out and reading it back cost ~29 s, this is ~9 s.
+          # gzip -1 over-reads by about a third against the default level, which is the safe direction for
+          # a guard and immaterial an order of magnitude below the threshold.
+          gz_size=$(tar --dereference --hard-dereference --directory site -c \
+                      --exclude=.git --exclude=.github . \
+                    | tee >(wc -c > "$RUNNER_TEMP/tar.size") | gzip -1 -c | wc -c)
+          tar_size=$(cat "$RUNNER_TEMP/tar.size")
           # the build step already printed the site's size and file count
-          printf 'tar %s B, compressed %s B (%s%% of 1 GiB)\n' \
+          printf 'tar %s B, compressed %s B at gzip -1 (%s%% of 1 GiB)\n' \
             "$tar_size" "$gz_size" "$((gz_size * 100 / 1073741824))"
           # 800 MB of compressed artifact: three quarters of the threshold the action warns at, so there is
           # room for a build to grow before anyone has to think about it

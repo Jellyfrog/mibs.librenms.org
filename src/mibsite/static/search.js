@@ -14,7 +14,7 @@
   var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
   var MIN_SUBSTRING = 3;   // below this a fragment matches too much to be worth the fetch
   var TEXT_RESULTS = 40;   // description matches resolved per query: each needs a row of the object table
-  var TEXT_BLOCKS = 3;     // table blocks fetched to resolve them
+  var TEXT_BLOCKS = 12;    // table blocks fetched to resolve them; they hold 4 KB each, not 50
   var MIN_OVERLAP = 2;     // one arc in common means nothing: every root ends in some small number
   var MAX_RESULTS = 200;  // rows kept per section
   var SHOWN = 50;         // rows shown per section on the results page
@@ -375,8 +375,11 @@
   // Objects whose name merely contains the query, from the substring index. Fetched only when the prefix
   // search came up thin, which is the sign that the query is a fragment: "octets" rather than "ifin".
   function findSubstring(lq) {
-    var blocks = pickBlocks(manifest.a || [], lq);
-    if (!blocks.length) return Promise.resolve([]);
+    var blocks = pickBlocks(manifest.a, lq);
+    // A fragment matching more of the index than the budget allows cannot be answered honestly. The blocks
+    // we could read are the alphabetically first by what precedes the fragment, not the objects anyone is
+    // after, so "sta" spanned 33 blocks and reading six of them cost 300 KB to show an arbitrary slice.
+    if (!blocks.length || blocks.length > MAX_BLOCKS) return Promise.resolve([]);
     return Promise.all(blocks.slice(0, MAX_BLOCKS).map(aliasBlock)).then(function (loaded) {
       var rows = [].concat.apply([], loaded);
       return dedupe(rows.filter(function (r) { return r[0].toLowerCase().indexOf(lq) >= 0; }),
@@ -388,16 +391,17 @@
   // What to show first, given a query matches some names at the start and others part way in. The MIB
   // decides before the match position does: "descr" matches fourteen vendor objects called `description`
   // at their start, and none of them is the sysDescr that was being looked for.
-  function ranked(forms) {
-    var starts = function (o) {
+  // Sorting 13,000 results to show 200 is the per-keystroke cost floor, so the three things the order asks
+  // about are decided once per row rather than twice per comparison.
+  function rankBy(forms, rows) {
+    rows.forEach(function (o) {
       var n = o.name.toLowerCase();
-      return forms.some(function (f) { return n.indexOf(f) === 0; }) ? 0 : 1;
-    };
-    return function (a, b) {
-      return (isStandard(a) ? 0 : 1) - (isStandard(b) ? 0 : 1)
-        || starts(a) - starts(b)
-        || (a.name.length - b.name.length) || cmp(a.name, b.name);
-    };
+      o.rank = (isStandard(o) ? 0 : 2) +
+        (forms.some(function (f) { return n.indexOf(f) === 0; }) ? 0 : 1);
+    });
+    return rows.sort(function (a, b) {
+      return (a.rank - b.rank) || (a.name.length - b.name.length) || cmp(a.name, b.name);
+    });
   }
   function isStandard(r) { return (r.vendor || "").indexOf("Standards (") === 0; }
 
@@ -462,7 +466,10 @@
   // substring indexes are asked for "powersupply" as well, while the full text keeps the words apart.
   function nameForms(lq) {
     var squashed = lq.replace(/[^a-z0-9]+/g, "");
-    return squashed && squashed !== lq ? [lq, squashed] : [lq];
+    // Only the closed-up form can match: no key in the name or substring index holds a separator, so
+    // looking up "power supply" there reads a block and scans a couple of thousand rows to keep none.
+    // The full text still sees the words apart -- it splits the query itself.
+    return squashed ? [squashed] : [];
   }
 
   function findName(q, want) {
@@ -499,7 +506,7 @@
             seen[key(o)] = true;
             return true;
           });
-          var all = objects.concat(extra).sort(ranked(forms));
+          var all = rankBy(forms, objects.concat(extra));
           // a description match whose name already matched is not a second result
           var text = described.filter(function (o) { return !seen[key(o)]; });
           return { oid: false, query: q, best: null, branch: null, enterprise: null, allUnder: true,

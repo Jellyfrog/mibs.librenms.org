@@ -47,6 +47,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from .model import ROOT_DIR, Module, Obj
@@ -55,6 +56,9 @@ from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_key, enterprise_number
 
 
 BLOCK_BYTES = 50_000  # one block is one fetch, so this is the most a keystroke costs
+# The object table is read by position, not scanned by prefix, so a block only has to hold the rows one
+# query resolves: 40 ids, a median of one block apart. At 50 KB a query read 50-150 KB to use 2 KB of it.
+TABLE_BYTES = 4_000
 
 # Prefix search finds ifInOctets from "ifin"; it cannot find it from "octets", which is what people type when
 # they remember the counter and not the MIB. So each name is also filed under the suffixes that start at a
@@ -190,13 +194,22 @@ def alias_entries(mods: list[Module]) -> list[tuple[str, str, str, int]]:
 # they sit together at the front of the object table, so reading them is one fetch rather than fifty; and
 # capping a word's postings keeps its best objects rather than an arbitrary slice.
 TEXT_WORD = re.compile(r"[a-z][a-z0-9]{2,}")
-# Words in more than this share of descriptions are dropped from the index. They are the ones that filter
-# nothing -- "the" is in 58% of descriptions, "this" 27% -- and they carry 14% of all postings between six
-# of them. The browser is told which words went, so a query containing one ignores it rather than finding
-# nothing. Everything else keeps every posting: a cap on postings per word silently lost the words this
-# index exists for, dropping 79% of "temperature", 90% of "power" and 92% of "alarm", for 3 MB compressed.
+# Two limits on the full text, measured over the real corpus of 927,117 described objects.
+#
+# Words in more than STOP_SHARE of descriptions are left out: they filter nothing ("the" is in 58% of
+# descriptions, "this" 27%) and six of them carry 14% of all postings. The browser is told which went, so a
+# query containing one ignores that word rather than finding nothing. The floor matters because a share is
+# meaningless on a small corpus: at 10% of a 300-object build every word looks common.
+#
+# Every other word keeps its first MAX_POSTINGS ids. Postings are built in importance order, so those are
+# the most looked-up objects that use the word, and the UI shows 40 of them. The depth is what two-word
+# queries spend: fan+speed intersects to 276 objects at 2,000 and 0 at 128, so it cannot be small. But it
+# need not be unbounded -- with the stop words gone the index is 13.8 MB in 277 blocks at 2,000, 19.2 MB in
+# 385 at 8,000, and 24.8 MB in 497 uncapped. Block count is what a query fetches, so the last of those
+# doubles the cost of every common term to keep postings ranked below 8,000 that nothing will display.
 STOP_SHARE = 0.10
-STOP_MIN = 1_000  # and a floor, so a share means something: in a 300-object build every word is "common"
+STOP_MIN = 1_000
+MAX_POSTINGS = 8_000
 
 
 def text_words(description: str | None) -> set[str]:
@@ -216,17 +229,19 @@ def text_objects(mods: list[Module], order) -> list[tuple[int, Obj]]:
     return out
 
 
-def text_table(objects: list[tuple[int, Obj]]) -> list[tuple[str, str, str]]:
+def text_table(objects: list[tuple[int, Obj]]) -> Iterator[tuple[str, str, str]]:
     """The object table, in id order. An id is a position, so no row stores one: the directory gives each
-    block's first id and the rest follow."""
-    return [("", f"{o.name}\t{o.oid}", str(idx)) for idx, o in objects]
+    block's first id and the rest follow. A generator, because 833,005 of these rows is 143 MB held only to
+    be written out in order."""
+    return (("", f"{o.name}\t{o.oid}", str(idx)) for idx, o in objects)
 
 
 def text_postings(objects: list[tuple[int, Obj]], stop_share: float = STOP_SHARE,
-                  stop_min: int = STOP_MIN) -> tuple[list[tuple[str, str, str]], list[str]]:
+                  stop_min: int = STOP_MIN,
+                  cap: int = MAX_POSTINGS) -> tuple[list[tuple[str, str, str]], list[str]]:
     """(rows, the words left out). A row is word -> the ids of the objects whose description uses it, as the
-    gaps between ids so the numbers stay small. Every posting is kept except for the words common enough to
-    filter nothing, which are returned so the browser can ignore them in a query."""
+    gaps between ids so the numbers stay small. Words common enough to filter nothing are left out and
+    returned; the rest keep their first `cap` ids, which are the most looked-up objects that use them."""
     by_word: dict[str, list[int]] = defaultdict(list)
     for i, (_, o) in enumerate(objects):
         for w in text_words(o.description):
@@ -238,7 +253,7 @@ def text_postings(objects: list[tuple[int, Obj]], stop_share: float = STOP_SHARE
         if len(by_word[w]) > limit:
             continue
         gaps, prev = [], 0
-        for i in by_word[w]:
+        for i in by_word[w][:cap]:
             gaps.append(str(i - prev))
             prev = i
         rows.append((w, w, ",".join(gaps)))
@@ -294,7 +309,7 @@ def _rows(entries: list[tuple[str, str, str, int]], rank: list[tuple[int, int]])
             for (sk, key, payload), idxs in merged.items()]
 
 
-def _write_rows(dir_: Path, rows: list[tuple[str, str, str]], max_bytes: int) -> list[str]:
+def _write_rows(dir_: Path, rows: Iterable[tuple[str, str, str]], max_bytes: int) -> list[str]:
     """Write rows in order, cut into blocks of at most max_bytes, and return each block's first row number.
 
     For the object table, whose key is a row's position rather than anything written down.
@@ -368,7 +383,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     texts = text_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
     postings, stop = text_postings(texts)
     w_first = _write(out_dir / "w", pack_blocks(postings, max_bytes))
-    t_first = _write_rows(out_dir / "t", text_table(texts), max_bytes)
+    t_first = _write_rows(out_dir / "t", text_table(texts), TABLE_BYTES)
     manifest = {
         "v": 4,
         "dirs": dirs,

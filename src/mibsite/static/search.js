@@ -387,10 +387,14 @@
   // What to show first, given a query matches some names at the start and others part way in. The MIB
   // decides before the match position does: "descr" matches fourteen vendor objects called `description`
   // at their start, and none of them is the sysDescr that was being looked for.
-  function ranked(lq) {
+  function ranked(forms) {
+    var starts = function (o) {
+      var n = o.name.toLowerCase();
+      return forms.some(function (f) { return n.indexOf(f) === 0; }) ? 0 : 1;
+    };
     return function (a, b) {
       return (isStandard(a) ? 0 : 1) - (isStandard(b) ? 0 : 1)
-        || (a.name.toLowerCase().indexOf(lq) === 0 ? 0 : 1) - (b.name.toLowerCase().indexOf(lq) === 0 ? 0 : 1)
+        || starts(a) - starts(b)
         || (a.name.length - b.name.length) || cmp(a.name, b.name);
     };
   }
@@ -447,18 +451,35 @@
     });
   }
 
+  // An identifier holds no spaces, so "power supply" is a name only once the gap is closed: the name and
+  // substring indexes are asked for "powersupply" as well, while the full text keeps the words apart.
+  function nameForms(lq) {
+    var squashed = lq.replace(/[^a-z0-9]+/g, "");
+    return squashed && squashed !== lq ? [lq, squashed] : [lq];
+  }
+
   function findName(q) {
-    var lq = q.toLowerCase().replace(/^.*::/, "");
-    var blocks = pickBlocks(manifest.n, lq), partial = blocks.length > MAX_BLOCKS;
-    return Promise.all(blocks.slice(0, MAX_BLOCKS).map(nameBlock)).then(function (loaded) {
-      var rows = [].concat.apply([], loaded).filter(function (r) { return r[4].indexOf(lq) === 0; });
+    var lq = q.toLowerCase().replace(/^.*::/, ""), forms = nameForms(lq);
+    var blocks = [], partial = false;
+    forms.forEach(function (f) {
+      var b = pickBlocks(manifest.n, f);
+      partial = partial || b.length > MAX_BLOCKS;
+      b.slice(0, MAX_BLOCKS).forEach(function (i) { if (blocks.indexOf(i) < 0) blocks.push(i); });
+    });
+    return Promise.all(blocks.map(nameBlock)).then(function (loaded) {
+      var rows = [].concat.apply([], loaded).filter(function (r) {
+        return forms.some(function (f) { return r[4].indexOf(f) === 0; });
+      });
       rows.sort(function (a, b) { return (a[0].length - b[0].length) || cmp(a[0], b[0]); });
       var objects = dedupe(rows.filter(function (r) { return !r[3]; }),
                            function (r) { return r[0] + "\t" + (r[1] || ""); },
                            function (r) { return object(r[2], r[0], r[1]); });
       var mibRows = rows.filter(function (r) { return r[3]; }), vendors = nameVendors(lq);
       var wanted = lq.length >= MIN_SUBSTRING;
-      return Promise.all([wanted ? findSubstring(lq) : [], wanted ? findText(lq) : []])
+      var fragments = wanted ? Promise.all(forms.map(findSubstring)).then(function (sets) {
+        return [].concat.apply([], sets);
+      }) : Promise.resolve([]);
+      return Promise.all([fragments, wanted ? findText(lq) : []])
         .then(function (both) {
           var inside = both[0], described = both[1];
           // by name and MIB, not by OID: a substring row carries no OID and a description row does, so
@@ -467,7 +488,7 @@
           var seen = {};
           objects.forEach(function (o) { seen[key(o)] = true; });
           var extra = inside.filter(function (o) { return !seen[key(o)]; });
-          var all = objects.concat(extra).sort(ranked(lq));
+          var all = objects.concat(extra).sort(ranked(forms));
           all.forEach(function (o) { seen[key(o)] = true; });
           // a description match whose name already matched is not a second result
           var text = described.filter(function (o) { return !seen[key(o)]; });

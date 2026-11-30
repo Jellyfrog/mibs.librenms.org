@@ -233,3 +233,19 @@ def test_full_text_finds_an_object_by_what_its_description_says(tmp_path):
     assert miss["text"] == []                          # and one of them does not
     # an object the name search already found is not repeated as a description hit
     assert [o["name"] for o in named["objects"]] == ["ifInOctets"] and named["text"] == []
+
+
+@needs_node
+def test_a_typed_space_still_finds_the_identifier(tmp_path):
+    """An identifier holds no spaces, so "power supply" matched no name at all and the objects called
+    powerSupplyName came back only as description hits."""
+    from mibsite.model import Module, Obj
+    from mibsite.search_index import write_search_index
+    objs = [Obj("powerSupplyName", "1.3.6.1.4.1.9.1.1", "column", description="Name of the unit."),
+            Obj("fanState", "1.3.6.1.4.1.9.1.2", "column", description="State of the power supply fan.")]
+    mods = [Module("P-MIB", "_root", "P-MIB", "pysmi", objects=objs)]
+    write_search_index(tmp_path / "data" / "search", mods, {mods[0].id: "Standards (IETF)"})
+    spaced, joined = _engine(tmp_path, "power supply", "powersupply")
+    assert [o["name"] for o in spaced["objects"]] == ["powerSupplyName"]   # the gap is closed for names
+    assert [o["name"] for o in spaced["text"]] == ["fanState"]            # and kept apart for the prose
+    assert [o["name"] for o in joined["objects"]] == ["powerSupplyName"]  # unchanged with no space typed

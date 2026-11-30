@@ -89,11 +89,6 @@ def restore_descriptions(modules, mibs_root: Path, extra: Path | None) -> None:
                 mod.identity["description"] = descs[ident.name]
 
 
-# GitHub Pages publishes at most 1 GB; the workflow fails the build well before that. The report says where
-# the space goes, because the object pages (objects.MAX_PAGES) are the one part with a dial on it.
-SIZE_BUDGET = 950_000_000
-
-
 def site_size(out: Path) -> tuple[int, list[tuple[str, int, int]]]:
     """(total bytes, [(top-level name, bytes, files)] biggest first) of the built site."""
     sections: dict[str, list[int]] = {}
@@ -110,13 +105,15 @@ def site_size(out: Path) -> tuple[int, list[tuple[str, int, int]]]:
 
 
 def report_size(out: Path) -> int:
+    """Where the space goes. Not a verdict: what GitHub measures is the compressed artifact, which the
+    workflow builds with the action's own tar and checks, so a number here could only mislead. The file
+    count is worth printing because tar spends a header and padding on each one, and the object pages
+    (objects.MAX_PAGES) are the part with a dial on them."""
     total, sections = site_size(out)
-    print(f"Site size: {total / 1e6:,.0f} MB of the {SIZE_BUDGET / 1e6:,.0f} MB budget"
-          f" ({total / SIZE_BUDGET:.0%})")
-    for name, size, files in sections[:6]:
-        print(f"  {name:<10} {size / 1e6:>8,.0f} MB  {files:>7,} files")
-    if total > SIZE_BUDGET:
-        print("  over budget: lower --object-pages (objects.MAX_PAGES)")
+    files = sum(f for _, _, f in sections)
+    print(f"Site size: {total / 1e6:,.0f} MB in {files:,} files")
+    for name, size, count in sections[:6]:
+        print(f"  {name:<10} {size / 1e6:>8,.0f} MB  {count:>7,} files")
     return total
 
 
@@ -160,7 +157,7 @@ def build(librenms: Path, out: Path, base_url: str, jobs: int, only: str | None,
     with phase("Writing search index"):
         # objects are numbered by the order the object-page budget reaches them, so the lowest full-text id
         # is the most looked-up object: that is the ranking and the fetch locality in one
-        weight = {mid: len(src) for mid, src in table.imported_by.items()}
+        weight = table.import_counts()
         write_search_index(out / "data" / "search", modules, vendors, imported_by=weight,
                            order=importance(usage, weight))
         index_v = _digest(out / "data" / "search" / "manifest.json")

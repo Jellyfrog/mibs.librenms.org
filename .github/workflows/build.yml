@@ -66,12 +66,11 @@ jobs:
           tar --dereference --hard-dereference --directory site -cf "$RUNNER_TEMP/artifact.tar" \
             --exclude=.git --exclude=.github .
           tar_size=$(stat -c%s "$RUNNER_TEMP/artifact.tar")
-          gzip -c "$RUNNER_TEMP/artifact.tar" | wc -c > "$RUNNER_TEMP/artifact.gz.size"
-          gz_size=$(cat "$RUNNER_TEMP/artifact.gz.size")
+          gz_size=$(gzip -c "$RUNNER_TEMP/artifact.tar" | wc -c)
           rm -f "$RUNNER_TEMP/artifact.tar"
-          printf 'site %s B in %s files, tar %s B, compressed %s B (%s%% of 1 GiB)\n' \
-            "$(du -sb site | cut -f1)" "$(find site -type f | wc -l)" "$tar_size" "$gz_size" \
-            "$((gz_size * 100 / 1073741824))"
+          # the build step already printed the site's size and file count
+          printf 'tar %s B, compressed %s B (%s%% of 1 GiB)\n' \
+            "$tar_size" "$gz_size" "$((gz_size * 100 / 1073741824))"
           # 800 MB of compressed artifact: three quarters of the threshold the action warns at, so there is
           # room for a build to grow before anyone has to think about it
           test "$gz_size" -lt 800000000

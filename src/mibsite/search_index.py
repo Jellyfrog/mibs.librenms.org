@@ -186,7 +186,6 @@ def alias_entries(mods: list[Module]) -> list[tuple[str, str, str, int]]:
 # capping a word's postings keeps its best objects rather than an arbitrary slice.
 TEXT_WORD = re.compile(r"[a-z][a-z0-9]{2,}")
 MAX_POSTINGS = 2_000  # per word: beyond this the tail is noise, and the cap keeps the best of it
-MIN_WORD = 3
 
 
 def text_words(description: str | None) -> set[str]:
@@ -218,7 +217,7 @@ def text_postings(objects: list[tuple[int, Obj]], cap: int = MAX_POSTINGS) -> li
     by_word: dict[str, list[int]] = defaultdict(list)
     for i, (_, o) in enumerate(objects):
         for w in text_words(o.description):
-            if len(w) >= MIN_WORD and len(by_word[w]) < cap:
+            if len(by_word[w]) < cap:
                 by_word[w].append(i)
     rows = []
     for w in sorted(by_word):
@@ -352,7 +351,6 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     texts = text_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
     w_first = _write(out_dir / "w", pack_blocks(text_postings(texts), max_bytes))
     t_first = _write_rows(out_dir / "t", text_table(texts), max_bytes)
-    named = len({(e[1], e[2]) for e in aliases})
     manifest = {
         "v": 4,
         "dirs": dirs,
@@ -368,7 +366,7 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
-    print(f"  {len(aliases):,} substring keys over {named:,} names in {len(a_first):,} blocks")
+    print(f"  {len(aliases):,} substring keys in {len(a_first):,} blocks")
     print(f"  {len(w_first):,} full-text blocks over {len(texts):,} described objects, "
           f"{len(t_first):,} table blocks")
     (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))

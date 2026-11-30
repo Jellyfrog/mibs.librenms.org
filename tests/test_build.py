@@ -69,7 +69,10 @@ def test_site_size_report(fixtures_dir, tmp_path, monkeypatch, capsys):
     capsys.readouterr()
     report_size(out)
     printed = capsys.readouterr().out
-    assert "Site size:" in printed and "of the 950 MB budget" in printed
+    # a size, a file count and where it goes -- but no verdict: what GitHub measures is the compressed
+    # artifact, which the workflow checks with the deploy action's own tar
+    assert "Site size:" in printed and "files" in printed and "budget" not in printed
+    assert "mib" in printed
 
 
 def test_pages_carry_the_search_index_version(fixtures_dir, tmp_path, monkeypatch):

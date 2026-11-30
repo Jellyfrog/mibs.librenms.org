@@ -53,6 +53,11 @@ class SymbolTable:
         self._resolve_pending()
         self._index()
 
+    def import_counts(self) -> dict[str, int]:
+        """Module id -> how many MIBs import it. Both of the site's budgets order by this through
+        objects.importance, so they have to be asking the same question: derived twice, they drift."""
+        return {mid: len(src) for mid, src in self.imported_by.items()}
+
     def resolve_module(self, importer: Module, name: str) -> Module | None:
         cands = self._by_modname.get(resolve_module(name, self._names), [])
         for pref in (importer.dir, ROOT_DIR, EXTERNAL_DIR):

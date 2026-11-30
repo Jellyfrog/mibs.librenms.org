@@ -697,7 +697,7 @@ def render_site(out: Path, modules: list[Module], table: SymbolTable, vendors: d
         return len(usage.objects[m.id]) if m.id in usage.objects else 0 if m.id in usage.modules else None
 
     selected = select(mods, vendors, usage, examples, object_cap,
-                      {mid: len(src) for mid, src in table.imported_by.items()})
+                      table.import_counts())
     contexts = [mib_context(m, table, vendors.get(m.id, "Other"), examples.get(m.id, {}), cfg, all_tcs,
                             modified.get(m.id), used_objects(m), related_mibs(m, vendors.get(m.id, "Other"),
                                          by_vendor[slugify(vendors.get(m.id, "Other"))]),

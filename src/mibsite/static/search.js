@@ -14,8 +14,14 @@
   // slice of it -- "sta" answered out of stack and state rather than the RMON objects below, and
   // 1.3.6.1.2.1 found 187 objects where it had found 200.
   var MAX_BLOCKS = 75;
-  var RUN_GAP = 4000;      // most unwanted bytes a request may read through to avoid another request
-  var PAGE_BATCH = 2;      // directory pages read at once: one names enough blocks for any query's budget
+  // Most unwanted bytes a request may read through to avoid another request. These are bytes of the file,
+  // which holds the blocks already gzipped, and a 4 KB block compresses to about 470 -- so this is roughly
+  // eight blocks of waste, not one.
+  var RUN_GAP = 4000;
+  // Directory pages read at once. One page names search_index.PAGE_BLOCKS of them, which is more than
+  // MAX_BLOCKS, so the first batch almost always ends the walk; raising either constant without the other
+  // costs a round trip per broad query, or re-reads the page region the comment on `lookup` describes.
+  var PAGE_BATCH = 2;
   var ID_DIGITS = 9;       // width an object id is padded to in the table's directory; the manifest says
   var ANCESTOR_PROBES = 3; // blocks probed for the object an instance OID hangs off
   var COMPLETIONS = 2;     // readings tried for a fragment that resolves to nothing on its own
@@ -86,7 +92,7 @@
     return { row: null, instance: "", branch: found.anc };
   }
 
-  // ---- index format v4 decoding (see search_index.py) ----
+  // ---- index format v5 decoding (see search_index.py) ----
   function frontDecode(s) {
     var out = [], prev = "";
     if (!s) return out;
@@ -159,7 +165,6 @@
 
   // ---- loading ----
   var manifest = null, loading = null, parsed = {};
-  function getText(url) { return fetch(url).then(function (r) { return r.ok ? r.text() : ""; }).catch(function () { return ""; }); }
   function loadManifest() {
     if (!loading) loading = fetch(url("manifest.json")).then(function (r) { return r.json(); }).then(function (m) {
       if (m.ent) ENTERPRISES = m.ent;
@@ -197,9 +202,6 @@
         return r.arrayBuffer();
       })
       .catch(function () { return null; });
-  }
-  function rangeText(name, off, len) {
-    return rangeBuffer(name, off, len).then(function (b) { return b ? inflate(b) : ""; });
   }
 
   // A directory page -> [[first key of a block, its offset, its length]]
@@ -245,12 +247,6 @@
     return batch(0);
   }
 
-  // parsed rows are cached per block, so typing more characters never re-parses one
-  function block(name, at, parse) {
-    var k = name + at[0];
-    return parsed[k] || (parsed[k] = rangeText(name, at[0], at[1]).then(parse));
-  }
-
   // Chunks of an index file in as few requests as they can be had. What a query wants lies near together --
   // a prefix or fragment runs through consecutive blocks, and the directory pages are side by side at the
   // end of the file -- so neighbours are read together, and a gap too small to be worth another round trip
@@ -285,7 +281,9 @@
   function parseNameRows(t) {
     return parseNames(t).map(function (r) { r.push(r[0].toLowerCase()); return r; });  // r[4] = lowercased
   }
-  function oidBlock(at) { return block("o", at, parseOids); }
+  function oidBlock(at) {
+    return readChunks("o", [at], parseOids).then(function (loaded) { return loaded[0]; });
+  }
 
   // One result per distinct key; every later row with the same key only bumps `also`, which is how a MIB
   // object that twenty MIBs declare stays one row that says so.
@@ -505,24 +503,24 @@
   // the smallest sit together at its front, so this is a couple of fetches rather than one per result.
   function fromTable(ids) {
     ids = ids.slice().sort(function (a, b) { return a - b; }).slice(0, RESOLVED);
-    if (!ids.length) return Promise.resolve([]);
-    if (!ranges || !manifest.t.keys.length) return Promise.resolve([]);
+    if (!ids.length || !ranges || !manifest.t.keys.length) return Promise.resolve([]);
     // Every id's directory page first, in one read: the ids a query resolves are spread through the table,
-    // so a page each would double the requests, and the pages are neighbours in the file.
-    var keys = ids.map(tableKey), at = [];
-    keys.forEach(function (k) {
-      var p = rootPage(manifest.t, k);
-      if (at.indexOf(p) < 0) at.push(p);
-    });
+    // so a page each would double the requests, and the pages are neighbours in the file. Each id's page is
+    // searched for once and kept, not searched for again to find where its page landed.
+    var keys = ids.map(tableKey), pageOf = keys.map(function (k) { return rootPage(manifest.t, k); });
+    var at = pageOf.filter(function (p, i) { return pageOf.indexOf(p) === i; });
     return dirPages("t", manifest.t, at).then(function (pages) {
       var want = {};
       ids.forEach(function (id, i) {
-        var page = pages[at.indexOf(rootPage(manifest.t, keys[i]))];
+        var page = pages[at.indexOf(pageOf[i])];
         if (!page.length) return;
-        var e = inPage(page, keys[i]), k = e[1];  // one entry per block, keyed by where it starts
-        (want[k] = want[k] || { at: [e[1], e[2]], rows: [] }).rows.push([id, id - +e[0]]);
+        var e = inPage(page, keys[i]);
+        // one entry per block, keyed by where it starts; the row is the id's distance into it
+        (want[e[1]] = want[e[1]] || { at: [e[1], e[2]], rows: [] }).rows.push([id, id - +e[0]]);
       });
-      var blocks = Object.keys(want).slice(0, TABLE_BLOCKS);
+      // in file order, which `readChunks` wants: the keys are byte offsets, and that they come back
+      // ascending is a rule about integer-like object keys rather than something to rely on
+      var blocks = Object.keys(want).sort(function (a, b) { return a - b; }).slice(0, TABLE_BLOCKS);
       return readChunks("t", blocks.map(function (k) { return want[k].at; }), parseTable).then(function (loaded) {
         var out = [];
         blocks.forEach(function (k, i) {
@@ -589,16 +587,20 @@
     while (key.length < ID_DIGITS) key = "0" + key;   // the table's keys are padded, so text order is id order
     return key;
   }
-  // Which root page an exact key falls in: arithmetic on what the manifest already holds, no fetch.
-  function rootPage(root, key) {
-    var keys = root.keys, lo = 0, hi = keys.length - 1, at = 0, mid;
-    while (lo <= hi) { mid = (lo + hi) >> 1; if (keys[mid] <= key) { at = mid; lo = mid + 1; } else hi = mid - 1; }
+  // The last of `n` entries whose key does not exceed `key`; `keyAt` reads one. Both levels of the
+  // directory are searched this way -- the root for the page, then the page for the block -- and an error
+  // here is silent, since a neighbouring block simply does not hold the row.
+  function floorAt(n, keyAt, key) {
+    var lo = 0, hi = n - 1, at = 0, mid;
+    while (lo <= hi) { mid = (lo + hi) >> 1; if (keyAt(mid) <= key) { at = mid; lo = mid + 1; } else hi = mid - 1; }
     return at;
   }
+  // Which root page an exact key falls in: arithmetic on what the manifest already holds, no fetch.
+  function rootPage(root, key) {
+    return floorAt(root.keys.length, function (i) { return root.keys[i]; }, key);
+  }
   function inPage(page, key) {
-    var l = 0, h = page.length - 1, b = 0, m;
-    while (l <= h) { m = (l + h) >> 1; if (page[m][0] <= key) { b = m; l = m + 1; } else h = m - 1; }
-    return page[b];
+    return page[floorAt(page.length, function (i) { return page[i][0]; }, key)];
   }
 
   // Full-text search over what the descriptions say. Every word of the query must appear, each matched as a
@@ -606,8 +608,11 @@
   // and resolving them is a couple of fetches because the smallest ids sit together at the front.
   function findText(lq) {
     var terms = lq.split(/[^a-z0-9]+/).filter(function (t) {
-      // a word the index left out as too common filters nothing, so it is not a reason to find nothing
-      return t.length >= MIN_SUBSTRING && !manifest.stop[t];
+      // A word the index cannot hold filters nothing, so it is not a reason to find nothing either -- the
+      // same reasoning as for a word left out as too common. The index takes a word as [a-z][a-z0-9]{2,}
+      // (search_index.TEXT_WORD), so "802" out of "802.1D bridge" is in no row, and intersecting it would
+      // empty a result set that "bridge" had filled.
+      return t.length >= MIN_SUBSTRING && /^[a-z]/.test(t) && !manifest.stop[t];
     });
     if (!terms.length || !manifest.w.keys.length) return Promise.resolve([]);
     return Promise.all(terms.map(function (t) { return postingsFor("w", manifest.w, t); }))
@@ -619,16 +624,28 @@
   // An identifier holds no spaces, so "power supply" is a name only once the gap is closed: the name and
   // substring indexes are asked for "powersupply" as well, while the full text keeps the words apart.
   function nameForms(lq) {
-    var squashed = lq.replace(/[^a-z0-9]+/g, "");
-    // Only the closed-up form can match: no key in the name or substring index holds a separator, so
-    // looking up "power supply" there reads a block and scans a couple of thousand rows to keep none.
+    var squashed = lq.replace(/[^a-z0-9]+/g, ""), out = [];
+    // The closed-up form is not the only one that can match. A hyphen is in the keys -- almost every MIB
+    // name has one, and IF-MIB is filed under "if-mib" -- so the query as typed is a form too, or searching
+    // a MIB by its own name finds nothing. Whitespace is in no key, so a query holding it is looked up
+    // closed up only, rather than reading a block and scanning a couple of thousand rows to keep none.
     // The full text still sees the words apart -- it splits the query itself.
-    return squashed ? [squashed] : [];
+    if (lq && lq !== squashed && !/\s/.test(lq)) out.push(lq);
+    if (squashed) out.push(squashed);
+    return out;
   }
 
   function findName(q, want) {
     var lq = q.toLowerCase().replace(/^.*::/, ""), forms = nameForms(lq);
-    var partial = false;
+    var partial = false, wanted = lq.length >= MIN_SUBSTRING;
+    // The other two indexes are asked at the same time as this one, not after it. Neither needs a name row
+    // -- they take the query and nothing else -- and waiting cost two round trips of the six a keystroke
+    // spends, because reading an index is now a directory page and then a block rather than one fetch.
+    var fragments = wanted ? Promise.all(forms.map(findSubstring)).then(function (sets) {
+      sets.forEach(function (set) { partial = partial || set.partial; });
+      return [].concat.apply([], sets.map(function (set) { return set.rows; }));
+    }) : Promise.resolve([]);
+    var described = wanted && want.text ? findText(lq) : Promise.resolve([]);
     return Promise.all(forms.map(function (f) { return lookup("n", manifest.n, f); })).then(function (runs) {
       var blocks = [];
       runs.forEach(function (run) {
@@ -648,12 +665,7 @@
                            function (r) { return r[0] + "\t" + (r[1] || ""); },
                            function (r) { return object(r[2], r[0], r[1]); });
       var mibRows = rows.filter(function (r) { return r[3]; }), vendors = nameVendors(lq);
-      var wanted = lq.length >= MIN_SUBSTRING;
-      var fragments = wanted ? Promise.all(forms.map(findSubstring)).then(function (sets) {
-        sets.forEach(function (set) { partial = partial || set.partial; });
-        return [].concat.apply([], sets.map(function (set) { return set.rows; }));
-      }) : Promise.resolve([]);
-      return Promise.all([fragments, wanted && want.text ? findText(lq) : []])
+      return Promise.all([fragments, described])
         .then(function (both) {
           var inside = both[0], described = both[1];
           // by name and MIB, not by OID: the same name reached by prefix and by fragment is one result,
@@ -788,8 +800,12 @@
       html += section("Mentioned in a description", res.text, res.totals.text, res.text.length
         ? "<p class=\"hint\">Objects whose description uses " + code(res.query) +
           ", though the name does not.</p>" : "");
-      if (res.partial) html += "<p class=\"hint\">This OID covers more of the tree than one search can read. " +
-        "Type more arcs, or browse <a href=\"" + ROOT + "/oid/\">the OID tree</a>.</p>";
+      // a name query sets `partial` too, and telling someone who typed a name to add OID arcs is no help
+      if (res.partial) html += res.oid
+        ? "<p class=\"hint\">This OID covers more of the tree than one search can read. " +
+          "Type more arcs, or browse <a href=\"" + ROOT + "/oid/\">the OID tree</a>.</p>"
+        : "<p class=\"hint\">This query matches more names than one search can read. " +
+          "Type more of the name.</p>";
       out.innerHTML = html || "<p>No results.</p>";
     };
     var run = function () {

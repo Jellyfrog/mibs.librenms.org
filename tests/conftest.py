@@ -54,7 +54,6 @@ def read_packed(path, root):
     """Every block of a packed index, in order, as (first key, block text) -- the inverse of
     search_index.pack, used to check what the writer actually laid down."""
     import gzip
-    from mibsite.search_index import PAGE_BLOCKS  # noqa: F401  (the layout's page size)
     data = path.read_bytes()
     spans, out = root["p"], []
     for i in range(0, len(spans), 2):

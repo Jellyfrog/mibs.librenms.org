@@ -294,13 +294,19 @@ def module_roots(mods: list[Module]) -> list[str]:
     return [module_root_oid(m) or "" for m in mods]
 
 
-def enterprise_vendors(mods: list[Module], vendors: dict[str, str]) -> dict[str, str]:
+def enterprise_vendors(mods: list[Module], vendors: dict[str, str],
+                       roots: list[str] | None = None) -> dict[str, str]:
     """IANA enterprise number -> vendor, for the vendors with a page here. An OID under 1.3.6.1.4.1.N that no
     MIB on this site defines can still be placed: the number says whose arc it is. The browser derives the
-    page slug, which is `slugify(vendor)` for every one of them."""
+    page slug, which is `slugify(vendor)` for every one of them.
+
+    `roots` is each module's root OID if the caller has them already: finding one walks every object of the
+    module, and the manifest needs the same list.
+    """
     counts: dict[int, Counter] = defaultdict(Counter)
-    for m in mods:
-        n = enterprise_number(module_root_oid(m))
+    found = roots if roots is not None else [module_root_oid(m) or "" for m in mods]
+    for m, root in zip(mods, found):
+        n = enterprise_number(root)
         if n is not None:
             counts[n][vendors.get(m.id, "")] += 1
     out: dict[str, str] = {}
@@ -336,8 +342,7 @@ def _rows(entries: list[tuple[str, str, str, int]], rank: list[tuple[int, int]])
 def _write_rows(path: Path, rows: Iterable[tuple[str, str, str]], max_bytes: int) -> dict:
     """Pack rows in order, cut into blocks of at most max_bytes, keyed by each block's first row number.
 
-    For the object table, whose key is a row's position rather than anything written down. The key is the
-    row number as decimal, which the browser compares as a number, not as text.
+    For the object table, whose key is a row's position rather than anything written down.
     """
     chunks: list[str] = []
     keys: list[str] = []
@@ -363,20 +368,15 @@ def _write_rows(path: Path, rows: Iterable[tuple[str, str, str]], max_bytes: int
     return pack(path, chunks, keys)
 
 
-def pack(path: Path, chunks: list[str], keys: list[str], page_blocks: int = PAGE_BLOCKS) -> dict:
+def pack(path: Path, chunks: list[str], keys: list[str]) -> dict:
     """Write one file holding every block of an index, then its directory pages, each chunk gzipped on its
     own, and return the root for the manifest: {"r": front-coded first key of each page, "p": [offset,
     length, ...] of each page}.
 
-    One file, read by range. A block is one fetch either way, so its size is what a query pays, and at 50 KB
-    the substring index fetched 20,470 gzipped bytes to use the 68 that held the key. Blocks have to be
-    small, which a directory cannot afford while every visitor downloads it: shrinking them twelvefold
-    multiplies it by twelve. So the directory is in two levels, the manifest keeps only its root, and a page
-    is read from the file like any block.
-
-    The reason this is one file rather than small files is the other kind of query. A fragment shorter than
-    the window matches a run of keys whose size is fixed by the corpus, not by the blocks; small files would
-    cut that run into one fetch each, where consecutive blocks in a file are one range.
+    One file rather than small files, because of what a short query matches: a fragment shorter than the
+    window, or a prefix like "sta", runs through a run of keys whose size is fixed by the corpus and not by
+    the blocks, and small files would cut that run into one fetch each where consecutive blocks in a file
+    are one range. Why the blocks are small, and the directory therefore in two levels, is on BLOCK_BYTES.
 
     Blocks come first because a page records where its blocks are, so their offsets must be known before a
     page can be written. Each chunk is gzipped alone, so a range read is useful on its own; the browser
@@ -388,10 +388,10 @@ def pack(path: Path, chunks: list[str], keys: list[str], page_blocks: int = PAGE
         spans.append((len(body), len(data)))
         body += data
     root_keys, root_spans = [], []
-    for p in range(0, len(chunks), page_blocks):
-        lines = front_code(keys[p:p + page_blocks]).split("\n")
+    for p in range(0, len(chunks), PAGE_BLOCKS):
+        lines = front_code(keys[p:p + PAGE_BLOCKS]).split("\n")
         # offset and length first: a sort key holds tabs of its own, so it has to be the last field
-        page = "\n".join(f"{off}\t{ln}\t{line}" for line, (off, ln) in zip(lines, spans[p:p + page_blocks]))
+        page = "\n".join(f"{off}\t{ln}\t{line}" for line, (off, ln) in zip(lines, spans[p:p + PAGE_BLOCKS]))
         data = gzip.compress(page.encode(), 6, mtime=0)
         root_spans.append((len(body), len(data)))
         body += data
@@ -444,9 +444,15 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     objects = indexed_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
     fragments = substring_postings(objects)
     a_root = _write(out_dir / "a.bin", pack_blocks(fragments, max_bytes))
+    # counted now and dropped: holding 2.6 million rows alive for a line of output is hundreds of
+    # megabytes through the two phases after this, which are the heaviest in the build
+    n_fragments = len(fragments)
+    del fragments
     postings, stop = text_postings(objects)
     w_root = _write(out_dir / "w.bin", pack_blocks(postings, max_bytes))
+    del postings
     t_root = _write_rows(out_dir / "t.bin", object_table(objects), TABLE_BYTES)
+    roots = module_roots(mods)
     manifest = {
         "v": 5,
         "dirs": dirs,
@@ -462,16 +468,16 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
         "idw": ID_DIGITS,  # width an object id is padded to in the table's directory
         # the vendor as its index in "vendors", not its name: 453 numbers name 450 vendors that are all in
         # that list already, and writing them out again cost 3.5 KB gzipped of the manifest
-        "e": {n: v_idx[name] for n, name in enterprise_vendors(mods, vendors).items()},
+        "e": {n: v_idx[name] for n, name in enterprise_vendors(mods, vendors, roots).items()},
         "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it
-        "mr": front_code(module_roots(mods)),  # each MIB's root OID, in this manifest's module order
+        "mr": front_code(roots),  # each MIB's root OID, in this manifest's module order
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
     def blocks_of(root: dict) -> int:
         return len(root["p"]) // 2
 
-    print(f"  {len(fragments):,} substring keys in {blocks_of(a_root):,} pages over {len(objects):,} objects")
+    print(f"  {n_fragments:,} substring keys in {blocks_of(a_root):,} pages over {len(objects):,} objects")
     print(f"  {blocks_of(w_root):,} full-text pages, {blocks_of(t_root):,} table pages, "
           f"{len(stop)} words too common to index")
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))

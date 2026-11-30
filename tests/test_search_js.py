@@ -322,3 +322,62 @@ def test_a_word_the_index_cannot_hold_is_not_a_reason_to_find_nothing(tmp_path):
     assert [o["name"] for o in arc["text"]] == ["dot1dBasePort"] == [o["name"] for o in plain["text"]]
     assert [o["name"] for o in base["text"]] == ["ifSpeed"]
     assert miss["text"] == []   # the words that can be held still all have to appear
+
+
+def _corpus(tmp_path):
+    """A small index with one of everything a query can reach: a hyphenated MIB name, camelCase object
+    names, a vendor arc, descriptions, and an object whose name only matches part way in."""
+    from mibsite.model import Module, Obj
+    from mibsite.search_index import write_search_index
+    ifmib = Module("IF-MIB", "_root", "IF-MIB", "pysmi", objects=[
+        Obj("ifTable", "1.3.6.1.2.1.2.2", "table", description="A list of interface entries."),
+        Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column",
+            description="The total number of octets received on the interface.")])
+    cpq = Module("CPQIDA-MIB", "hp", "hp/CPQIDA-MIB", "pysmi", objects=[
+        Obj("cpqDaPhyDrvStatus", "1.3.6.1.4.1.232.3.2.5.1.1.6", "column",
+            description="Physical drive status, sampled hourly in degrees Celsius.")])
+    ctron = Module("CTRMONXT-MIB", "enterasys", "enterasys/CTRMONXT-MIB", "pysmi", objects=[
+        Obj("ctDiscoveryControlLastDeleteTime", "1.3.6.1.4.1.52.4.3.2.20.2.1.9", "column",
+            description="When the row was last deleted.")])
+    mods = [cpq, ctron, ifmib]
+    write_search_index(tmp_path / "data" / "search", mods,
+                       {ifmib.id: "Standards (IETF)", cpq.id: "HP", ctron.id: "Enterasys Networks"})
+    return mods
+
+
+# Every shape of query the site answers, and the result it must reach. Two "found nothing at all" bugs got
+# in -- a MIB could not be found by its own name, and a word the full text cannot hold emptied the result
+# set -- and both were one query shape silently returning an empty section while the others still worked.
+FINDS = [
+    ("IF-MIB", "mibs", "IF-MIB"),                                   # a MIB by its whole hyphenated name
+    ("if-mib", "mibs", "IF-MIB"),                                   # and in the case nobody types
+    ("CPQIDA", "mibs", "CPQIDA-MIB"),                               # by the start of it
+    ("ifInOctets", "objects", "ifInOctets"),                        # an object by its whole name
+    ("ifinoct", "objects", "ifInOctets"),                           # by a prefix, case-folded
+    ("Octets", "objects", "ifInOctets"),                            # by a fragment at a word boundary
+    ("qDaP", "objects", "cpqDaPhyDrvStatus"),                       # by a fragment inside a word
+    ("trolLast", "objects", "ctDiscoveryControlLastDeleteTime"),    # and one further in than that
+    ("ControlLastDelete", "objects", "ctDiscoveryControlLastDeleteTime"),  # longer than the key window
+    ("octets received", "text", "ifInOctets"),                      # words of a description
+    ("degrees celsius", "text", "cpqDaPhyDrvStatus"),               # words no name holds
+    # an OID in full answers in `best`, not `objects`: what lies below a leaf is nothing
+    ("1.3.6.1.2.1.2.2.1.10", "best", "ifInOctets"),
+    (".1.3.6.1.2.1.2.2.1.10", "best", "ifInOctets"),                # with the leading dot people paste
+    ("1.3.6.1.2.1.2.2.1.10.5", "best", "ifInOctets"),               # an instance of one
+    ("1.3.6.1.4.1.232", "objects", "cpqDaPhyDrvStatus"),            # a vendor's arc
+    ("1.4.1.232.3", "objects", "cpqDaPhyDrvStatus"),                # pasted out of the middle of one
+    ("Enterasys", "vendors", "Enterasys Networks"),                 # a vendor by name
+]
+
+
+@needs_node
+def test_every_kind_of_query_finds_something(tmp_path):
+    _corpus(tmp_path)
+    results = _engine(tmp_path, *[q for q, _, _ in FINDS])
+    missing = []
+    for (q, section, want), res in zip(FINDS, results):
+        found = res[section]
+        names = [found["name"]] if section == "best" else [r["name"] for r in found]
+        if want not in names:
+            missing.append(f"{q!r} -> {section}: {names or 'nothing'}")
+    assert not missing, "queries that stopped finding what they should:\n  " + "\n  ".join(missing)

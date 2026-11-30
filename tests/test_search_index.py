@@ -2,7 +2,7 @@ import json
 from conftest import packed_text, read_packed
 from mibsite.model import Module, Obj
 from mibsite.search_index import (bare_name, indexed_objects, substring_keys, substring_postings,
-                                  text_postings, block_line, encode_block, encode_roots, enterprise_vendors,
+                                  text_postings, block_line, encode_block, enterprise_vendors,
                                   module_roots, oid_name, pack_blocks, write_search_index)
 from mibsite.vendors import credit_rank
 
@@ -62,15 +62,19 @@ def test_enterprise_vendors_name_an_arc_with_no_mib_under_it():
     assert enterprise_vendors([plain], {plain.id: "Other"}) == {}  # no page to offer
 
 
-def test_module_roots_are_written_in_oid_order(tmp_path):
+def test_every_modules_root_is_in_the_manifest(tmp_path):
+    """A numeric query needs every root -- to say which MIBs live under an OID, and what a MIB that merely
+    declares an object there is rooted at. It was a 27 KB file read in full by every such query; front
+    coded it is 13 KB, so it rides in the manifest and is answered without a fetch."""
     a = Module("A-MIB", "_root", "A-MIB", "pysmi", objects=[Obj("a", "1.3.6.1.4.1.10.1", "scalar")])
     b = Module("B-MIB", "_root", "B-MIB", "pysmi", objects=[Obj("b", "1.3.6.1.4.1.9.1", "scalar")])
     c = Module("C-MIB", "_root", "C-MIB", "pysmi", objects=[Obj("c", None, "scalar")])
-    roots = module_roots([a, b, c])
-    assert roots == [("1.3.6.1.4.1.9.1", 1), ("1.3.6.1.4.1.10.1", 0)]  # arc order, and C-MIB has no OID
-    assert encode_roots(roots) == "1.3.6.1.4.1.9.1\t1\n1.3.6.1.4.1.10.1\t0\n"
-    write_search_index(tmp_path, [a, b, c], {})
-    assert (tmp_path / "roots.txt").read_text() == encode_roots(module_roots([a, b, c]))
+    assert module_roots([a, b, c]) == ["1.3.6.1.4.1.10.1", "1.3.6.1.4.1.9.1", ""]   # C-MIB has no OID
+    man = write_search_index(tmp_path, [a, b, c], {})
+    # in the order of man["modules"], so the browser indexes it by module; front coded against the line
+    # before, which is what makes 4,918 of them affordable in a file everyone downloads
+    assert man["mr"].splitlines() == ["0 1.3.6.1.4.1.10.1", "12 9.1", "0 "]
+    assert not (tmp_path / "roots.txt").exists()
 
 
 def test_blocks_pack_to_the_budget_and_front_code_against_the_line_before():

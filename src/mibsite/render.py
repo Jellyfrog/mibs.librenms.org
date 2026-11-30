@@ -78,7 +78,7 @@ def smi_date(value: str) -> tuple[str, str] | None:
     """SMI ExtUTCTime (LAST-UPDATED/REVISION) -> (ISO 8601 for <time datetime>, YYYY-MM-DD to show).
     Forms: YYMMDDHHMMZ (19YY) and YYYYMMDDHHMMZ."""
     v = (value or "").strip().rstrip("Zz")
-    if not v.isdigit() or len(v) not in (10, 12):
+    if not v.isdecimal() or len(v) not in (10, 12):
         return None
     if len(v) == 10:
         v = "19" + v
@@ -109,9 +109,15 @@ def source_url(m: Module, cfg: SiteConfig) -> str:
 META_DESCRIPTION_MAX = 160  # search results show about this much
 
 
+# Characters XML 1.0 forbids outright. Three MIB descriptions in LibreNMS carry one (a backspace, a 0x06),
+# and str.split() does not drop them: it treats only whitespace as whitespace. They would make feed.xml
+# unparseable for every reader, so they go where text enters a description.
+_FORBIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
 def clip(text: str, limit: int = META_DESCRIPTION_MAX) -> str:
     """Whitespace collapsed, cut at a word boundary to at most `limit` characters ("…" marks a cut)."""
-    text = " ".join(text.split())
+    text = " ".join(_FORBIDDEN.sub("", text).split())
     if len(text) <= limit:
         return text
     cut = text[:limit - 1]

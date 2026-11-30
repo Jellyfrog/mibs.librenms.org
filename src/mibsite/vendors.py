@@ -179,7 +179,7 @@ def parse_enterprise_numbers(text: str) -> dict[int, str]:
     lines = text.splitlines()
     result: dict[int, str] = {}
     for i, line in enumerate(lines[:-1]):
-        if line.isdigit():
+        if line.isdecimal():
             org = lines[i + 1].strip()
             if org:
                 result[int(line)] = org
@@ -235,7 +235,7 @@ def module_root_oid(m: Module) -> str | None:
 def enterprise_number(oid: str | None) -> int | None:
     """N for an OID under 1.3.6.1.4.1.N (IANA private enterprises), else None."""
     arcs = (oid or "").split(".")
-    if arcs[:6] == ["1", "3", "6", "1", "4", "1"] and len(arcs) > 6 and arcs[6].isdigit():
+    if arcs[:6] == ["1", "3", "6", "1", "4", "1"] and len(arcs) > 6 and arcs[6].isdecimal():
         return int(arcs[6])
     return None
 

@@ -32,7 +32,7 @@ def _oid(body: str) -> str | None:
     inner = m.group(1)
     arcs = re.findall(r"\((\d+)\)", inner)
     parts = inner.split()
-    if parts and parts[-1].isdigit():
+    if parts and parts[-1].isdecimal():
         arcs.append(parts[-1])
     return ".".join(arcs) or None
 

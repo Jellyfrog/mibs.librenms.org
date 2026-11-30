@@ -10,7 +10,10 @@ from .parse_regex import WELL_KNOWN
 
 
 def oid_key(oid: str) -> tuple[int, ...]:
-    return tuple(int(x) for x in oid.split(".") if x.isdigit())
+    """Arc order. A lenient parse can leave an arc that is no number; it sorts before every real one rather
+    than being dropped, which made 1.3.6.1 and 1.3.6.x.1 compare equal, and `isdigit` let through
+    characters int() rejects, such as a latin-1 superscript."""
+    return tuple(int(x) if x.isdecimal() else -1 for x in oid.split("."))
 
 
 @dataclass

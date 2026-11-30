@@ -1,7 +1,7 @@
 import json
 from conftest import packed_text, read_packed
 from mibsite.model import Module, Obj
-from mibsite.search_index import (bare_name, indexed_objects, substring_keys, substring_postings,
+from mibsite.search_index import (PAGE_BLOCKS, bare_name, indexed_objects, substring_keys, substring_postings,
                                   text_postings, block_line, encode_block, enterprise_vendors,
                                   module_roots, oid_name, pack_blocks, write_search_index)
 from mibsite.vendors import credit_rank
@@ -149,7 +149,7 @@ def test_every_object_is_in_the_substring_index(tmp_path):
     blocks = read_packed(tmp_path / "a.bin", man["a"])
     assert sum(len(text.splitlines()) for _, text in blocks) == len(rows)   # every key, one row each
     # the manifest holds one key per page of 64 blocks, not one per block
-    assert len(man["a"]["r"].splitlines()) == -(-len(blocks) // 64)
+    assert len(man["a"]["r"].splitlines()) == -(-len(blocks) // PAGE_BLOCKS)
     assert man["aw"] == 8                             # and the window the browser must cut a query into
 
 
@@ -215,7 +215,7 @@ def test_a_directory_page_can_be_read_on_its_own(tmp_path):
     """Each page front-codes its keys from scratch and carries its blocks' offsets, so a query reads the one
     page its key falls in and nothing before it. A page that coded against the page before would need them
     all."""
-    from mibsite.search_index import PAGE_BLOCKS, pack
+    from mibsite.search_index import pack
     chunks = [f"row {i}\n" for i in range(PAGE_BLOCKS + 5)]
     keys = [f"key{i:04d}" for i in range(len(chunks))]
     root = pack(tmp_path / "x.bin", chunks, keys)

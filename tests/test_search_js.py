@@ -290,3 +290,35 @@ def test_a_fragment_from_the_middle_of_a_name_is_found(tmp_path):
     # where in the name they match. "defghabcdefghabc" is two windows of "defghabc", which abcdefghAbcdefgh
     # holds -- once. So the resolved name is checked for the whole fragment, and this one is dropped.
     assert unchecked["objects"] == []
+
+
+@needs_node
+def test_a_mib_is_found_by_its_own_hyphenated_name(tmp_path):
+    """A query was reduced to its letters and digits before being looked up, on the reasoning that no key in
+    the name index holds a separator. Hyphens are in the keys -- almost every MIB name has one, and IF-MIB
+    is filed under "if-mib" -- so searching a MIB by its own name found nothing at all."""
+    _index(tmp_path)
+    full, part, spaced = _engine(tmp_path, "IF-MIB", "NETGEAR-INVENTORY", "power supply")
+    assert [m["name"] for m in full["mibs"]] == ["IF-MIB"]
+    assert [m["name"] for m in part["mibs"]] == ["NETGEAR-INVENTORY-MIB"]
+    # a space is still closed up, since no key holds one: "power supply" must not read a block to keep none
+    assert spaced["mibs"] == [] and spaced["objects"] == []
+
+
+@needs_node
+def test_a_word_the_index_cannot_hold_is_not_a_reason_to_find_nothing(tmp_path):
+    """The full text stores words as [a-z][a-z0-9]{2,}, so a query word starting with a digit is in no row.
+    Intersecting it emptied the whole result set: "802.1D bridge" found nothing where "bridge" found the
+    object, which is the same mistake the stop words were given their own list to avoid."""
+    from mibsite.model import Module, Obj
+    from mibsite.search_index import write_search_index
+    objs = [Obj("dot1dBasePort", "1.3.6.1.2.1.17.1.4.1.1", "column",
+                description="The port number of the IEEE 802.1D bridge port."),
+            Obj("ifSpeed", "1.3.6.1.2.1.2.2.1.5", "column",
+                description="An estimate of the interface 10BaseT bandwidth in bits per second.")]
+    mods = [Module("BRIDGE-MIB", "_root", "BRIDGE-MIB", "pysmi", objects=objs)]
+    write_search_index(tmp_path / "data" / "search", mods, {mods[0].id: "Standards (IETF)"})
+    arc, base, plain, miss = _engine(tmp_path, "802.1D bridge", "10baseT bandwidth", "bridge", "802 nonsense")
+    assert [o["name"] for o in arc["text"]] == ["dot1dBasePort"] == [o["name"] for o in plain["text"]]
+    assert [o["name"] for o in base["text"]] == ["ifSpeed"]
+    assert miss["text"] == []   # the words that can be held still all have to appear

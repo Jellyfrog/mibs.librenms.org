@@ -63,12 +63,25 @@ jobs:
       # over 1 GB. Build the artifact the same way the action does and measure that.
       - name: Size guard (Pages warns over 1 GiB of compressed artifact; refuses over 10 GB)
         run: |
+          # The guard's job is to fail the build, so the exit status of tar has to reach it: without this
+          # the pipeline reports wc's status, and a tar that dies half way leaves the guard passing on the
+          # gzip of a truncated stream.
+          set -o pipefail
           # one pass over the site: writing a 1 GB tar out and reading it back cost ~29 s, this is ~9 s.
           # gzip -1 over-reads by about a third against the default level, which is the safe direction for
           # a guard and immaterial an order of magnitude below the threshold.
+          #
+          # The second reader is a fifo and not `tee >(wc -c > file)`, because bash does not wait for a
+          # process substitution: the size could still be unwritten when it is read back, and an empty
+          # tar_size fails the test below with "integer expression expected".
+          rm -f "$RUNNER_TEMP/tar.fifo" "$RUNNER_TEMP/tar.size"
+          mkfifo "$RUNNER_TEMP/tar.fifo"
+          wc -c < "$RUNNER_TEMP/tar.fifo" > "$RUNNER_TEMP/tar.size" &
+          counter=$!
           gz_size=$(tar --dereference --hard-dereference --directory site -c \
                       --exclude=.git --exclude=.github . \
-                    | tee >(wc -c > "$RUNNER_TEMP/tar.size") | gzip -1 -c | wc -c)
+                    | tee "$RUNNER_TEMP/tar.fifo" | gzip -1 -c | wc -c)
+          wait "$counter"
           tar_size=$(cat "$RUNNER_TEMP/tar.size")
           # the build step already printed the site's size and file count
           printf 'tar %s B, compressed %s B at gzip -1 (%s%% of 1 GiB)\n' \

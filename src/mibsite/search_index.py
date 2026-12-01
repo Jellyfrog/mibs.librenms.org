@@ -1,27 +1,25 @@
-"""Range-read static search index (format v5).
+"""Block-packed static search index (format v4).
 
 Layout under data/search/:
-  manifest.json  {"v":5, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
-                  "n": root of the name index, "o": the OIDs, "a": the substrings, "w": the full text,
-                  "t": the object table  -- each {"r": front-coded first key of each directory page,
-                                                  "p": [offset, length, ...] of each page in the file},
-                  "aw": the substring key's window, "idw": the table key's padding,
+  manifest.json  {"v":4, "dirs":[...], "vendors":[...], "modules":[[name, dirIdx, vendorIdx]],
+                  "n": front-coded first key of each name block,
+                  "o": front-coded first OID of each OID block,
+                  "a": front-coded first key of each substring block, "aw": the key's window,
+                  "w": front-coded first word of each full-text block,
                   "stop": [words too common to index],
-                  "e": {enterprise number: index into "vendors"}, "ent": enterprises OID,
-                  "root": root dir,
-                  "oids": [roots a pasted fragment is completed against],
-                  "mr": front-coded root OID of each module, in the order of "modules"}
-  <x>.bin        one file per index: every block, then every directory page, each gzipped on its own.
-                 A page's line is  offset TAB length TAB <shared> <rest of the block's first key>.
-    n.bin  name block:      <shared> <rest of name> TAB oid-or-empty TAB modIdx[,modIdx...]
-    o.bin  OID block:       <shared> <rest of OID>  TAB name         TAB modIdx[,modIdx...]
-    a.bin  substring block: <shared> <rest of key>  TAB gaps between the ids whose name holds it
-    w.bin  full-text block: <shared> <rest of word> TAB gaps between the ids whose text uses it
-    t.bin  object table, in id order, one line each: name TAB oid TAB modIdx
+                  "t": [first object id of each object-table block],
+                  "e": {enterprise number: vendor}, "ent": enterprises OID, "root": root dir,
+                  "oids": [roots a pasted fragment is completed against]}
+  roots.txt      one line per module with a root OID:  oid TAB modIdx   (sorted by OID)
+  n/<i>.txt      name block i:  <shared> <rest of name> TAB oid-or-empty TAB modIdx[,modIdx...]
+  a/<i>.txt      substring block i: <shared> <rest of key> TAB gaps between the ids whose name holds it
+  w/<i>.txt      full-text block i: <shared> <rest of word> TAB gaps between the ids whose text uses it
+  t/<i>.txt      object table block i, in id order, one line each:  name TAB oid TAB modIdx
+  o/<i>.txt      OID block i:   <shared> <rest of OID>  TAB name        TAB modIdx[,modIdx...]
 
-Every key is sorted once and the run is cut into blocks of at most BLOCK_BYTES. A query binary-searches the
-root the manifest carries, reads the one directory page that can hold its key, and from that page reads the
-block -- or, for a prefix that runs through several, reads them in one range.
+Every key is sorted once and the run is cut into blocks of at most BLOCK_BYTES. The manifest holds the
+search key each block starts at, so a query binary-searches that directory and fetches the one block that
+can hold it, reading on into the next only while its first key still matches.
 
 The previous format sharded by prefix: a shard held every key starting with P and split when its file grew
 past the budget, emitting one child per next character or arc however small it was. That left 32,537 files
@@ -36,9 +34,8 @@ matches contiguous. It also orders a descendant before a look-alike, since "." s
 1.3.6.1.4.1.9.1 comes before 1.3.6.1.4.1.97, so a query for Cisco is answered out of Cisco. Arc order is
 restored in the browser, which sorts results for display.
 
-"mr" answers "which MIBs live under this OID" exactly and at once, which the blocks cannot for a branch
-whose subtree outruns what one search may read, and "what is this MIB rooted at" for a MIB that merely
-declares an object under the query -- which is every MIB a query for a leaf OID finds.
+roots.txt is fetched only for a numeric query. It answers "which MIBs live under this OID" exactly and at
+once, which the blocks cannot for a branch whose subtree outruns what one search may read.
 
 Two things in the OID index keep a search honest about what it found. A name is prefixed with "-" when the
 object cannot carry an instance, so a query below it is reported as an unregistered subtree rather than as
@@ -47,7 +44,6 @@ ordered best first, so the OID that twenty MIBs re-declare is credited to the on
 """
 from __future__ import annotations
 
-import gzip
 import json
 import re
 from array import array
@@ -56,20 +52,13 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from .model import ROOT_DIR, Module, Obj
+from .symbols import oid_key
 from .vendors import ENTERPRISES_OID, KNOWN_ROOTS, credit_key, enterprise_number, module_root_oid
 
 
-# A block is one fetch, so its size is what a query pays. 50 KB was the size when the manifest held one
-# flat directory entry per block and every visitor downloaded all of them: the block had to be big to keep
-# that list short. Measured on the real corpus, the substring index then fetched 20,470 gzipped bytes to
-# use 68 of them -- the row for the key -- and the five directories came to 98 KB gzipped before a key was
-# pressed. A directory in two levels unties the two: the manifest holds one key per page, a page is read
-# from the file like any other chunk and only when a query needs it, and a block can be small.
-BLOCK_BYTES = 4_000
-PAGE_BLOCKS = 64  # blocks one directory page covers
-ID_DIGITS = 9     # width of a zero-padded object-table row number
+BLOCK_BYTES = 50_000  # one block is one fetch, so this is the most a keystroke costs
 # The object table is read by position, not scanned by prefix, so a block only has to hold the rows one
-# query resolves: 40 ids, a median of one block apart.
+# query resolves: 40 ids, a median of one block apart. At 50 KB a query read 50-150 KB to use 2 KB of it.
 TABLE_BYTES = 4_000
 
 # Prefix search finds ifInOctets from "ifin"; it cannot find it from "octets", which is what people type when
@@ -283,30 +272,23 @@ def text_postings(objects: list[tuple[int, Obj]], stop_share: float = STOP_SHARE
     return rows, stop
 
 
-def module_roots(mods: list[Module]) -> list[str]:
-    """Each module's root OID, in manifest order, empty where it has none.
-
-    This was a file of its own, read in full by every numeric query, because it answers two questions that
-    no other index does: which MIBs live under an OID, and what the root of a MIB is. Both are over the same
-    4,918 OIDs, and front coding them costs 13 KB -- less than half what the file cost per query -- so they
-    go in the manifest and are answered without a fetch.
-    """
-    return [module_root_oid(m) or "" for m in mods]
+def module_roots(mods: list[Module]) -> list[tuple[str, int]]:
+    """(root OID, module index) for every module that has one, in OID order."""
+    roots = [(oid, i) for i, m in enumerate(mods) if (oid := module_root_oid(m))]
+    return sorted(roots, key=lambda r: (oid_key(r[0]), r[1]))
 
 
-def enterprise_vendors(mods: list[Module], vendors: dict[str, str],
-                       roots: list[str] | None = None) -> dict[str, str]:
+def encode_roots(roots: list[tuple[str, int]]) -> str:
+    return "".join(f"{oid}\t{i}\n" for oid, i in roots)
+
+
+def enterprise_vendors(mods: list[Module], vendors: dict[str, str]) -> dict[str, str]:
     """IANA enterprise number -> vendor, for the vendors with a page here. An OID under 1.3.6.1.4.1.N that no
     MIB on this site defines can still be placed: the number says whose arc it is. The browser derives the
-    page slug, which is `slugify(vendor)` for every one of them.
-
-    `roots` is each module's root OID if the caller has them already: finding one walks every object of the
-    module, and the manifest needs the same list.
-    """
+    page slug, which is `slugify(vendor)` for every one of them."""
     counts: dict[int, Counter] = defaultdict(Counter)
-    found = roots if roots is not None else [module_root_oid(m) or "" for m in mods]
-    for m, root in zip(mods, found):
-        n = enterprise_number(root)
+    for m in mods:
+        n = enterprise_number(module_root_oid(m))
         if n is not None:
             counts[n][vendors.get(m.id, "")] += 1
     out: dict[str, str] = {}
@@ -339,21 +321,19 @@ def _rows(entries: list[tuple[str, str, str, int]], rank: list[tuple[int, int]])
             for (sk, key, payload), idxs in merged.items()]
 
 
-def _write_rows(path: Path, rows: Iterable[tuple[str, str, str]], max_bytes: int) -> dict:
-    """Pack rows in order, cut into blocks of at most max_bytes, keyed by each block's first row number.
+def _write_rows(dir_: Path, rows: Iterable[tuple[str, str, str]], max_bytes: int) -> list[str]:
+    """Write rows in order, cut into blocks of at most max_bytes, and return each block's first row number.
 
     For the object table, whose key is a row's position rather than anything written down.
     """
-    chunks: list[str] = []
-    keys: list[str] = []
+    dir_.mkdir(parents=True, exist_ok=True)
+    first: list[str] = []
     cur: list[str] = []
     size, n = 0, 0
 
     def flush() -> None:
-        chunks.append("".join(cur))
-        # zero-padded, so that the one directory the browser has compares row numbers correctly as text:
-        # "100" sorts before "99" otherwise. Front coding makes the padding almost free.
-        keys.append(f"{n - len(cur):0{ID_DIGITS}d}")
+        (dir_ / f"{len(first)}.txt").write_text("".join(cur))
+        first.append(str(n - len(cur)))
 
     for _, payload, extra in rows:
         line = f"{payload}\t{extra}\n"
@@ -365,50 +345,20 @@ def _write_rows(path: Path, rows: Iterable[tuple[str, str, str]], max_bytes: int
         n += 1
     if cur:
         flush()
-    return pack(path, chunks, keys)
+    return first
 
 
-def pack(path: Path, chunks: list[str], keys: list[str]) -> dict:
-    """Write one file holding every block of an index, then its directory pages, each chunk gzipped on its
-    own, and return the root for the manifest: {"r": front-coded first key of each page, "p": [offset,
-    length, ...] of each page}.
-
-    One file rather than small files, because of what a short query matches: a fragment shorter than the
-    window, or a prefix like "sta", runs through a run of keys whose size is fixed by the corpus and not by
-    the blocks, and small files would cut that run into one fetch each where consecutive blocks in a file
-    are one range. Why the blocks are small, and the directory therefore in two levels, is on BLOCK_BYTES.
-
-    Blocks come first because a page records where its blocks are, so their offsets must be known before a
-    page can be written. Each chunk is gzipped alone, so a range read is useful on its own; the browser
-    inflates it with DecompressionStream rather than relying on the host to serve an encoding for a range.
-    """
-    body, spans = bytearray(), []
-    for text in chunks:
-        data = gzip.compress(text.encode(), 6, mtime=0)
-        spans.append((len(body), len(data)))
-        body += data
-    root_keys, root_spans = [], []
-    for p in range(0, len(chunks), PAGE_BLOCKS):
-        lines = front_code(keys[p:p + PAGE_BLOCKS]).split("\n")
-        # offset and length first: a sort key holds tabs of its own, so it has to be the last field
-        page = "\n".join(f"{off}\t{ln}\t{line}" for line, (off, ln) in zip(lines, spans[p:p + PAGE_BLOCKS]))
-        data = gzip.compress(page.encode(), 6, mtime=0)
-        root_spans.append((len(body), len(data)))
-        body += data
-        root_keys.append(keys[p])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(body)
-    return {"r": front_code(root_keys), "p": [n for span in root_spans for n in span]}
-
-
-def _write(path: Path, blocks: list[list[tuple[str, str, str]]]) -> dict:
-    """Pack an index: one chunk per block, keyed by the whole sort key the block starts at.
+def _write(dir_: Path, blocks: list[list[tuple[str, str, str]]]) -> list[str]:
+    """Write each block as <i>.txt and return the directory: the whole sort key each block starts at.
 
     The whole key, not just the part a query compares against. Rows are ordered by the key's later fields
     too, so a run of rows sharing a searchable key can straddle a block boundary; every field is separated
     by a tab, which sorts below every character a key can hold, so a query still compares as their prefix.
     """
-    return pack(path, [encode_block(rows) for rows in blocks], [rows[0][0] for rows in blocks])
+    dir_.mkdir(parents=True, exist_ok=True)
+    for i, rows in enumerate(blocks):
+        (dir_ / f"{i}.txt").write_text(encode_block(rows))
+    return [rows[0][0] for rows in blocks]
 
 
 def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, str],
@@ -437,48 +387,36 @@ def write_search_index(out_dir: Path, modules: list[Module], vendors: dict[str, 
     vendor_names = sorted({vendors.get(m.id, "") for m in mods})
     d_idx = {d: i for i, d in enumerate(dirs)}
     v_idx = {v: i for i, v in enumerate(vendor_names)}
-    n_root = _write(out_dir / "n.bin", pack_blocks(_rows(name_entries, rank), max_bytes))
-    o_root = _write(out_dir / "o.bin", pack_blocks(_rows(oid_entries, rank), max_bytes))
+    n_first = _write(out_dir / "n", pack_blocks(_rows(name_entries, rank), max_bytes))
+    o_first = _write(out_dir / "o", pack_blocks(_rows(oid_entries, rank), max_bytes))
     # The two indexes that answer in ids: fragments of a name, words of a description. Both are resolved
     # through the one object table, so both number the objects the same way.
     objects = indexed_objects(mods, order or (lambda m: (m.name.lower(), m.id)))
     fragments = substring_postings(objects)
-    a_root = _write(out_dir / "a.bin", pack_blocks(fragments, max_bytes))
-    # counted now and dropped: holding 2.6 million rows alive for a line of output is hundreds of
-    # megabytes through the two phases after this, which are the heaviest in the build
-    n_fragments = len(fragments)
-    del fragments
+    a_first = _write(out_dir / "a", pack_blocks(fragments, max_bytes))
     postings, stop = text_postings(objects)
-    w_root = _write(out_dir / "w.bin", pack_blocks(postings, max_bytes))
-    del postings
-    t_root = _write_rows(out_dir / "t.bin", object_table(objects), TABLE_BYTES)
-    roots = module_roots(mods)
+    w_first = _write(out_dir / "w", pack_blocks(postings, max_bytes))
+    t_first = _write_rows(out_dir / "t", object_table(objects), TABLE_BYTES)
     manifest = {
-        "v": 5,
+        "v": 4,
         "dirs": dirs,
         "vendors": vendor_names,
         "modules": [[m.name, d_idx[m.dir], v_idx[vendors.get(m.id, "")]] for m in mods],
-        "n": n_root,
-        "w": w_root,
+        "n": front_code(n_first),
+        "w": front_code(w_first),
         "stop": stop,  # words left out of the full text: a query ignores them rather than finding nothing
-        "t": t_root,
-        "a": a_root,
+        "t": [int(i) for i in t_first],
+        "a": front_code(a_first),
         "aw": SUBSTR_WINDOW,  # a query longer than this is cut into windows, so the browser must know it
-        "o": o_root,
-        "idw": ID_DIGITS,  # width an object id is padded to in the table's directory
-        # the vendor as its index in "vendors", not its name: 453 numbers name 450 vendors that are all in
-        # that list already, and writing them out again cost 3.5 KB gzipped of the manifest
-        "e": {n: v_idx[name] for n, name in enterprise_vendors(mods, vendors, roots).items()},
+        "o": front_code(o_first),
+        "e": enterprise_vendors(mods, vendors),
         "ent": ENTERPRISES_OID,  # the browser links /oid/<ent>/ and reads the arc below it
-        "mr": front_code(roots),  # each MIB's root OID, in this manifest's module order
         "oids": list(KNOWN_ROOTS),  # roots a pasted OID fragment is completed against
         "root": ROOT_DIR,
     }
-    def blocks_of(root: dict) -> int:
-        return len(root["p"]) // 2
-
-    print(f"  {n_fragments:,} substring keys in {blocks_of(a_root):,} pages over {len(objects):,} objects")
-    print(f"  {blocks_of(w_root):,} full-text pages, {blocks_of(t_root):,} table pages, "
+    print(f"  {len(fragments):,} substring keys in {len(a_first):,} blocks over {len(objects):,} objects")
+    print(f"  {len(w_first):,} full-text blocks, {len(t_first):,} table blocks, "
           f"{len(stop)} words too common to index")
+    (out_dir / "roots.txt").write_text(encode_roots(module_roots(mods)))
     (out_dir / "manifest.json").write_text(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False))
     return manifest

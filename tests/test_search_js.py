@@ -1,4 +1,4 @@
-from conftest import needs_node, read_packed
+from conftest import needs_node
 import json
 import subprocess
 from pathlib import Path
@@ -45,24 +45,29 @@ def test_js_decodes_python_index(tmp_path):
     from mibsite.search_index import write_search_index
     objs = [Obj(f"o{i}", f"1.3.6.1.4.1.9.{i}", "scalar") for i in range(300)] + [
         Obj("ifInOctets", "1.3.6.1.2.1.2.2.1.10", "column"), Obj("noOid", None, "scalar")]
-    man = write_search_index(tmp_path, [Module("BIG-MIB", "acme", "acme/BIG-MIB", "pysmi", objects=objs)],
-                             {}, max_bytes=2_000)
-    oid_blocks = [text for _, text in read_packed(tmp_path / "o.bin", man["o"])]
-    name_blocks = [text for _, text in read_packed(tmp_path / "n.bin", man["n"])]
-    assert len(oid_blocks) > 1 and len(name_blocks) > 1   # several blocks, so the directory is exercised
+    write_search_index(tmp_path, [Module("BIG-MIB", "acme", "acme/BIG-MIB", "pysmi", objects=objs)], {},
+                       max_bytes=2_000)
+    blocks = {d.name: len(list(d.iterdir())) for d in (tmp_path / "n", tmp_path / "o")}
     script = f"""
-const s = require({json.dumps(str(JS))});
+const fs = require("fs"), s = require({json.dumps(str(JS))});
+const dir = {json.dumps(str(tmp_path))};
+const man = JSON.parse(fs.readFileSync(dir + "/manifest.json", "utf8"));
+const read = (sub, n) => {{
+  const out = [];
+  for (let i = 0; i < n; i++) out.push(fs.readFileSync(`${{dir}}/${{sub}}/${{i}}.txt`, "utf8"));
+  return out;
+}};
 const rows = [], names = [];
-{json.dumps(oid_blocks)}.forEach(t => rows.push(...s.parseOids(t)));
-{json.dumps(name_blocks)}.forEach(t => names.push(...s.parseNames(t)));
-console.log(JSON.stringify({{n: s.frontDecode({json.dumps(man["n"]["r"])}),
-                             o: s.frontDecode({json.dumps(man["o"]["r"])}), rows, names}}));
+read("o", {blocks["o"]}).forEach(t => rows.push(...s.parseOids(t)));
+read("n", {blocks["n"]}).forEach(t => names.push(...s.parseNames(t)));
+console.log(JSON.stringify({{n: s.frontDecode(man.n), o: s.frontDecode(man.o), rows, names}}));
 """
     res = json.loads(subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True).stdout)
+    assert len(res["n"]) == blocks["n"] and len(res["o"]) == blocks["o"]  # one directory entry per block
     assert sorted(r[0] for r in res["rows"]) == sorted(o.oid for o in objs if o.oid)
     assert ["noOid", None, 0, False] in res["names"]  # an object without OID is not shown as a MIB
     assert ["o42", "1.3.6.1.4.1.9.42", 0, False] in res["names"] and ["BIG-MIB", None, 0, True] in res["names"]
-    # the root is sorted, which is what makes the binary search legal
+    # the directory is sorted, which is what makes the binary search legal
     assert res["o"] == sorted(res["o"]) and res["n"] == sorted(res["n"])
 
 
@@ -71,19 +76,11 @@ def _engine(tmp_path, *queries):
     script = f"""
 const fs = require("fs"), path = require("path");
 const dir = {json.dumps(str(tmp_path))};
-global.fetch = (url, opts) => {{
-  const f = path.join(dir, url.replace(/^\\//, "").replace(/\\?.*$/, ""));
-  if (!fs.existsSync(f)) return Promise.resolve({{ ok: false, status: 404, text: () => Promise.resolve("") }});
-  const buf = fs.readFileSync(f);
-  const range = opts && opts.headers && opts.headers.Range;   // as the host serves it: a 206 of raw bytes
-  if (range) {{
-    const m = /bytes=(\\d+)-(\\d+)/.exec(range);
-    const part = new Uint8Array(buf.subarray(+m[1], +m[2] + 1));
-    return Promise.resolve({{ ok: true, status: 206, arrayBuffer: () => Promise.resolve(part.buffer) }});
-  }}
-  const t = buf.toString("utf8");
-  return Promise.resolve({{ ok: true, status: 200, text: () => Promise.resolve(t),
-                           json: () => Promise.resolve(JSON.parse(t)) }});
+global.fetch = (url) => {{
+  const f = path.join(dir, url.replace(/^\\//, ""));
+  if (!fs.existsSync(f)) return Promise.resolve({{ ok: false, text: () => Promise.resolve("") }});
+  const t = fs.readFileSync(f, "utf8");
+  return Promise.resolve({{ ok: true, text: () => Promise.resolve(t), json: () => Promise.resolve(JSON.parse(t)) }});
 }};
 const s = require({json.dumps(str(JS))});
 (async () => {{

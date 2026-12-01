@@ -48,25 +48,3 @@ def canon(html: str) -> str:
     p.feed(html)
     p.close()
     return "".join(p.out)
-
-
-def read_packed(path, root):
-    """Every block of a packed index, in order, as (first key, block text) -- the inverse of
-    search_index.pack, used to check what the writer actually laid down."""
-    import gzip
-    data = path.read_bytes()
-    spans, out = root["p"], []
-    for i in range(0, len(spans), 2):
-        page = gzip.decompress(data[spans[i]:spans[i] + spans[i + 1]]).decode()
-        prev = ""          # each page front-codes from scratch, so that it can be read on its own
-        for line in page.split("\n"):
-            off, length, key_part = line.split("\t", 2)
-            shared, _, rest = key_part.partition(" ")
-            prev = prev[:int(shared)] + rest
-            out.append((prev, gzip.decompress(data[int(off):int(off) + int(length)]).decode()))
-    return out
-
-
-def packed_text(path, root):
-    """Every block of a packed index joined, for assertions about what is or is not stored."""
-    return "".join(text for _, text in read_packed(path, root))
